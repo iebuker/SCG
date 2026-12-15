@@ -1,2 +1,3 @@
-/.quarto/
 /.venv
+/.quarto/
+/_site/

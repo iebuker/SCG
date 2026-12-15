@@ -4,7 +4,7 @@ title: "R Usage"
 
 ## Overview
 
-SCG is implemented in Python but can be accessed from R via the [reticulate](https://rstudio.github.io/reticulate/) package. This page demonstrates how to load the pre-computed SCG results from the [data application](data-application.qmd) and work with them in R. We also show how to fit the model from scratch in R for users who prefer that workflow.
+SCG is implemented in Python but can be accessed from R via the [reticulate](https://rstudio.github.io/reticulate/) package. This page demonstrates how to load the SCG results written by the [data application](data-application.qmd) and work with them in R. We also show how to fit the model from scratch in R for users who prefer that workflow.
 
 ## Setup
 
@@ -23,7 +23,7 @@ np <- import("numpy")
 
 ## Loading Pre-computed Results
 
-The results from the data application are saved in `../results/` and can be loaded directly in R without re-fitting the model.
+Running the [data application](data-application.qmd) writes its results to `../results/`; once it has been run, they can be loaded directly in R without re-fitting the model.
 
 ### SCG Classifications
 
@@ -127,7 +127,7 @@ Y_np <- t(Y_np)
 dims <- dim(Y_np)
 N <- dims[1]
 P <- dims[2]
-K <- L <- as.integer(round(2 * log(P)))
+K <- L <- as.integer(round(3 * log(P)))
 
 init <- scr$scr_init(
   Y = Y_np,
@@ -145,24 +145,14 @@ init <- scr$scr_init(
   dtype = scr$DTYPE
 )
 
-kernel_hypers <- scr$pick_kernel_params(
-  init = init,
-  S = as.matrix(spot_info[, c("x", "y")])
-)
-K_np <- scr$rq_kernel(
-  as.matrix(spot_info[, c("x", "y")]),
-  v2 = 1.0,
-  rho = 0.1 * kernel_hypers$rho,
-  alpha = kernel_hypers$alpha
-)
-
-fit <- scr$cavi(
+sel <- scr$select_lengthscale(
   torch$as_tensor(Y_np, device = scr$DEVICE, dtype = scr$DTYPE),
-  torch$as_tensor(K_np, device = scr$DEVICE, dtype = scr$DTYPE),
+  as.matrix(spot_info[, c("x", "y")]),
   init,
-  max_iter = 60L,
-  verbose = FALSE
+  kernel = "matern52",
+  cavi_kwargs = list(max_iter = 60L)
 )
+fit <- sel$fit
 
 results <- scr$classify_edges(fit$params, M = 500L, alpha = 0.1)
 ```

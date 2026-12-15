@@ -1,2 +1,10 @@
 __pycache__/
+*.egg-info/
+build/
+dist/
 .DS_Store
+.quarto/
+.pytest_cache/
+
+# Outputs written by the documentation notebooks
+results/
