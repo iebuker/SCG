@@ -1,0 +1,61 @@
+"""The HSGP prior should be close to the exact GP it approximates."""
+
+import numpy as np
+import pytest
+import torch
+
+import scr
+from scr.hsgp import _clone_init, update_xi_hsgp
+from scr.kernels import kernel_matrix
+from scr.model import update_xi
+
+KERNELS = ["se", "matern32", "matern52"]
+LENGTHSCALES = [0.25, 0.5]
+
+
+@pytest.mark.parametrize("kernel", KERNELS)
+@pytest.mark.parametrize("ell", LENGTHSCALES)
+def test_kernel_matrix_close_to_exact(kernel, ell):
+    g = np.linspace(-1.0, 1.0, 30)
+    xx, yy = np.meshgrid(g, g)
+    S = np.c_[xx.ravel(), yy.ravel()]
+    basis = scr.HSGPBasis(S, ell, kernel=kernel)
+    err = np.abs(basis.kernel_matrix().cpu().numpy() - kernel_matrix(S, ell=ell, kernel=kernel))
+    assert err.max() < 0.05
+    assert err.mean() < 0.002
+
+
+def _xi_updates(data, kernel, ell, extra_m=0):
+    """One exact and one HSGP update of Xi from the same variational state."""
+    Y, S, init = data
+    basis = scr.HSGPBasis(S, ell, kernel=kernel, extra_m=extra_m)
+    state = scr.cavi(Y, None, _clone_init(init), max_iter=10, min_iter=10,
+                     verbose=False, basis=basis)["params"]
+
+    def args():
+        return (state["mu_Theta"], state["Sigma_Theta_list"], state["mu_eta"],
+                state["Sigma_eta_list"], state["mu_Xi"].clone(), state["var_Xi"].clone(),
+                state["a_sigma"], state["b_sigma"])
+
+    Kmat = torch.as_tensor(kernel_matrix(S, ell=ell, kernel=kernel), device=scr.DEVICE, dtype=scr.DTYPE)
+    mean_exact, var_exact = update_xi(Y, Kmat, *args())
+    mean_hsgp, var_hsgp = update_xi_hsgp(Y, basis, *args())
+    rel_mean = torch.linalg.norm(mean_hsgp - mean_exact) / torch.linalg.norm(mean_exact)
+    rel_var = torch.linalg.norm(var_hsgp - var_exact) / torch.linalg.norm(var_exact)
+    return float(rel_mean), float(rel_var)
+
+
+@pytest.mark.parametrize("kernel", KERNELS)
+@pytest.mark.parametrize("ell", LENGTHSCALES)
+def test_xi_update_close_to_exact(data, kernel, ell):
+    rel_mean, rel_var = _xi_updates(data, kernel, ell)
+    assert rel_mean < 0.06
+    assert rel_var < 0.05
+
+
+@pytest.mark.parametrize("kernel", KERNELS)
+def test_more_basis_functions_get_closer(data, kernel):
+    rule = _xi_updates(data, kernel, 0.25)
+    more = _xi_updates(data, kernel, 0.25, extra_m=10)
+    assert more[0] < rule[0]
+    assert more[1] < rule[1]
