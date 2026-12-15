@@ -15,37 +15,40 @@ pip install git+https://github.com/iebuker/SCG.git
 
 ## Quickstart
 
-The core SCG workflow has four steps: simulate or load data, build the kernel, fit the model, and classify edges.
+The core SCG workflow has four steps: simulate or load data, initialize, fit the model, and classify edges.
 
 ### 1. Setup
 
 ```python
+import numpy as np
 import torch
 import scr
 
 scr.set_seed(123)
 ```
 
-### 2. Data & kernel
+### 2. Data & initialization
 
 ```python
-Y, S, info = scr.simulate_data_cov(N=2500, p=30)
+Y, S, info = scr.simulate_data_cov(N=10000, p=10)
 
-init = scr.scr_init(Y, L=7, K=7, device=scr.DEVICE, dtype=scr.DTYPE)
-
-hp = scr.pick_kernel_params(init, S)
-Kmat = scr.rq_kernel(S, rho=hp["rho"], alpha=hp["alpha"])
+L = K = int(np.round(3 * np.log(Y.shape[1])))
+init = scr.scr_init(Y, L=L, K=K, a_delta=(2.1, 3.1), b_delta=1.0,
+                    a0=2.0, b0=1.0, nu=3.0, device=scr.DEVICE, dtype=scr.DTYPE)
 ```
 
 ### 3. Fit
 
+`scr.select_lengthscale` estimates the Matérn 5/2 length-scale from the data, builds the HSGP basis, fits the model by CAVI, and checks that adding basis functions does not change the fitted correlation surfaces.
+
 ```python
-fit = scr.cavi(
+sel = scr.select_lengthscale(
     torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE),
-    torch.as_tensor(Kmat, device=scr.DEVICE, dtype=scr.DTYPE),
+    S,
     init,
-    max_iter=60,
+    cavi_kwargs={"max_iter": 60},
 )
+fit = sel["fit"]
 ```
 
 ### 4. Identify SCGs

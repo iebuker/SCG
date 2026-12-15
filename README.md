@@ -14,10 +14,22 @@ process priors, and `eta_i` (`K`,) are latent factor scores. Inference is
 performed via coordinate-ascent variational inference (CAVI) under a
 mean-field approximation.
 
+The Gaussian-process priors use a Matérn 5/2 kernel (squared exponential and
+Matérn 3/2 are also available) and are approximated with a Hilbert-space basis
+(HSGP; Solin & Särkkä 2020; Riutort-Mayol et al. 2023), which keeps the cost
+linear in the number of spots. The exact GP is kept as a reference for small
+datasets.
+
 ## Installation
 
 ```bash
 pip install git+https://github.com/iebuker/SCG.git
+```
+
+The code as used for the bioRxiv preprint is tagged `v0.1-preprint`:
+
+```bash
+pip install git+https://github.com/iebuker/SCG.git@v0.1-preprint
 ```
 
 Requires: 
@@ -30,25 +42,35 @@ Requires:
 ## Quick start
 
 ```python
+import numpy as np
 import torch
 import scr
 
 scr.set_seed(0)
 
 # 1. data + spatial coordinates
-Y, S, info = scr.simulate_data_cov(N=500, p=30, seed=0)
+Y, S, info = scr.simulate_data_cov(N=10000, p=10, seed=0)
 
-# 2. spatial GP prior covariance over the locations
-Kmat = scr.rq_kernel(S, rho=0.3, alpha=1.0)
-
-# 3. sparse-PCA warm start
-init = scr.scr_init(Y, L=7, K=5, a_delta=(2.1, 3.1),
+# 2. sparse-PCA warm start, with L = K = round(3 log p)
+L = K = int(np.round(3 * np.log(Y.shape[1])))
+init = scr.scr_init(Y, L=L, K=K, a_delta=(2.1, 3.1),
                     b_delta=1.0, a0=2.0, b0=1.0, nu=3.0)
 
-# 4. move data + kernel onto the device/dtype, then run CAVI
+# 3. length-scale from the data, HSGP basis, CAVI
 Y_t = torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE)
-K_t = torch.as_tensor(Kmat, device=scr.DEVICE, dtype=scr.DTYPE)
-out = scr.cavi(Y_t, K_t, init, max_iter=40)
+sel = scr.select_lengthscale(Y_t, S, init, cavi_kwargs={"max_iter": 100})
+fit = sel["fit"]
+```
+
+The exact GP remains available as a reference for small datasets: pass
+`scr.kernels.kernel_matrix(S, ell=sel["ell"], kernel="matern52")` (as a tensor)
+to `scr.cavi` in place of `basis`.
+
+## Tests
+
+```bash
+pip install -e ".[test]"
+pytest
 ```
 
 See https://iebuker.github.io/SCG/ for a full worked example in Python and R, along with installation instructions.

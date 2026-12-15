@@ -47,12 +47,12 @@ N, P = Y_np.shape
 
 ### Initialization
 
-Initialization plays a critical role in variational inference. We provide `scr.scr_init`, which implements a sparse PCA-based warm start that performs well in practice (see Supplementary Materials for further details). The two key choices are $L$ and $K$: we recommend $L = \text{round}(2 \log G)$ and $K = L$ as conservative defaults, though $K$ can alternatively be selected via SVD to explain a desired proportion of variance.
+Initialization plays a critical role in variational inference. We provide `scr.scr_init`, which implements a sparse PCA-based warm start that performs well in practice (see Supplementary Materials for further details). The two key choices are $L$ and $K$: we use $L = K = \text{round}(3 \log G)$.
 
 ```{python}
 #| eval: false
 
-K = L = np.round(2 * np.log(P)).astype(int)
+K = L = int(np.round(3 * np.log(P)))
 
 init = scr.scr_init(
     Y=Y_np,
@@ -71,37 +71,32 @@ init = scr.scr_init(
 )
 ```
 
-### Kernel
+### Kernel, basis and CAVI
 
-The kernel function governs how spatial correlation decays with distance. `scr.pick_kernel_params` provides a data-driven heuristic for selecting hyperparameters from the initialization. For this dataset we scale the returned `rho` by 0.1, as the default length-scale produced overly broad spatial patterns; users should adjust this scaling if correlation fields appear too smooth or too noisy. Standardizing spatial coordinates prior to fitting can aid interpretability of the length-scale. Both squared-exponential and rational quadratic kernels are implemented; any other kernel can be substituted as needed.
+The fields $\Xi$ have Matérn 5/2 Gaussian-process priors, approximated with a Hilbert-space basis (HSGP; [Solin & Särkkä, 2020](https://doi.org/10.1007/s11222-019-09886-w); [Riutort-Mayol et al., 2023](https://doi.org/10.1007/s11222-022-10167-2)) so that the cost grows linearly with the number of spots. `scr.select_lengthscale`
 
-```{python}
-#| eval: false
+1. estimates the length-scale from the data, by fitting the squared kernel to the correlation by lag of Ledoit–Wolf covariance matrices computed on tiles of the slide (after [Fox & Dunson, 2015](https://jmlr.org/papers/v16/fox15a.html), Appendix C);
+2. sets the boundary factor and the number of basis functions per axis by the rules of Riutort-Mayol et al. (2023), with a margin of two length-scales between the spots and the boundary;
+3. fits the model by coordinate-ascent variational inference (CAVI), which stops when the relative L2 change in the variational parameters stays below `tol` (or at `max_iter`);
+4. refits with five more basis functions per axis and reports whether the fitted correlation surfaces changed.
 
-kernel_hypers = scr.pick_kernel_params(init=init, S=S_np, score_quantile=0.9)
-
-K_np = scr.rq_kernel(
-    S_np,
-    v2=1.0,
-    rho=0.1 * kernel_hypers["rho"],
-    alpha=kernel_hypers["alpha"],
-)
-```
-
-### CAVI
-
-Model fitting is done via coordinate-ascent variational inference (CAVI), which iteratively updates the variational parameters to maximize the evidence lower bound. We run for `max_iter=60` iterations. Examining the convergence plot below, we note that 20–30 iterations constitute an ideal stopping point as the relative L2 change in variational parameters is quite small thereafter. Users should increase the maximum number of iterations if the relative L2 change has not flattened by the final iteration.
+The exact GP is kept as a reference for small datasets: `scr.kernels.kernel_matrix` builds the prior covariance with the same kernel and length-scale, to be passed to `scr.cavi` in place of the basis.
 
 ```{python}
 #| eval: false
 
-fit = scr.cavi(
+sel = scr.select_lengthscale(
     torch.as_tensor(Y_np, device=scr.DEVICE, dtype=scr.DTYPE),
-    torch.as_tensor(K_np, device=scr.DEVICE, dtype=scr.DTYPE),
+    S_np,
     init,
-    max_iter=60,
-    verbose=False,
+    kernel="matern52",
+    cavi_kwargs={"max_iter": 60},
 )
+fit = sel["fit"]
+
+os.makedirs("../results", exist_ok=True)
+with open("../results/fit.pkl", "wb") as f:
+    pickle.dump(fit, f)
 ```
 
 ```{python}
@@ -110,6 +105,8 @@ with open("../results/fit.pkl", "rb") as f:
 ```
 
 ### Convergence
+
+Users should increase `max_iter` if the relative L2 change has not flattened by the final iteration.
 
 ```{python}
 trace = fit["trace"]
