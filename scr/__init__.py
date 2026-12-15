@@ -1,7 +1,6 @@
 from .analysis import (
     classify_edges,
     cov2cor,
-    pick_kernel_params,
     rv_coefficient,
     simulate_data_cov,
 )
@@ -26,23 +25,21 @@ from .utils import (
     frob,
     frob_array,
     l2,
-    rademacher_vec,
-    rq_kernel,
     sample_sigma2,
     sample_theta,
     sample_xi,
-    se_kernel,
     set_seed,
     solve_spd,
     to_numpy,
 )
+from . import elbo, hsgp, kernels
+from .hsgp import HSGPBasis, select_lengthscale
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "DEVICE",
     "DTYPE",
-    "rademacher_vec",
     "solve_spd",
     "compute_M",
     "extract_LK_at_i",
@@ -60,12 +57,8 @@ __all__ = [
     "update_xi",
     "cavi",
     "scr_init",
-    "simulate_data",
-    "rq_kernel",
-    "se_kernel",
     "cov2cor",
     "rv_coefficient",
-    "pick_kernel_params",
     "simulate_data_cov",
     "classify_edges",
     "to_numpy",
@@ -73,5 +66,10 @@ __all__ = [
     "sample_xi",
     "sample_sigma2",
     "canonical_edge",
+    "elbo",
+    "hsgp",
+    "kernels",
+    "HSGPBasis",
+    "select_lengthscale",
     "__version__",
 ]

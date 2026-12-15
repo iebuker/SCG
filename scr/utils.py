@@ -16,10 +16,7 @@ DTYPE = torch.float64
 __all__ = [
     "DEVICE",
     "DTYPE",
-    "rademacher_vec",
     "solve_spd",
-    "rq_kernel",
-    "se_kernel",
     "frob",
     "frob_array",
     "l2",
@@ -36,32 +33,6 @@ __all__ = [
 # ==========================================================================
 # Basic helpers
 # ==========================================================================
-
-
-def rademacher_vec(n, device=DEVICE, dtype=DTYPE):
-    """
-    Rademacher vectors are the probe vectors behind the Hutchinson estimators
-    used in this package: for any matrix ``A`` and a vector ``z`` with i.i.d.
-    +/-1 entries, ``E[z * (A z)] = diag(A)`` and ``E[z^T A z] = trace(A)``.
-    See :func:`scr.model.update_xi`, which uses this identity to estimate the
-    marginal posterior variances of the GP coefficients.
-
-    Parameters
-    ----------
-    n : int
-        Length of the vector.
-    device : torch.device, optional
-        Device on which to allocate the result. Defaults to :data:`DEVICE`.
-    dtype : torch.dtype, optional
-        Floating-point dtype of the result. Defaults to :data:`DTYPE`.
-
-    Returns
-    -------
-    torch.Tensor
-        Tensor of shape ``(n,)`` with entries in ``{-1, +1}``.
-    """
-    z = torch.randint(0, 2, (n,), device=device)
-    return (2 * z - 1).to(dtype)
 
 
 def frob(A):
@@ -199,104 +170,6 @@ def solve_spd(A, B, jitter=1e-8, max_tries=3, symmetrize=False):
             eps = jitter if eps == 0.0 else eps * 10.0
 
     raise RuntimeError(f"solve_spd failed after {max_tries} attempts: {last_err}")
-
-
-# ==========================================================================
-# Stationary covariance kernels (low allocation)
-# ==========================================================================
-
-
-def rq_kernel(S, v2=1.0, rho=0.3, alpha=1.0, jitter=1e-5):
-    """Rational-quadratic covariance matrix
-
-    Builds the ``n x n`` kernel matrix
-
-        K[i, j] = v2 * (1 + ||S[i] - S[j]||^2 / (2 * alpha * rho^2))^(-alpha)
-
-    plus ``jitter`` on the diagonal for numerical positive-definiteness.
-
-    Parameters
-    ----------
-    S : array_like, shape (n, d)
-        Spatial coordinates of the ``n`` locations.
-    v2 : float, optional
-        Marginal variance (kernel amplitude). Defaults to ``1.0``.
-    rho : float, optional
-        Length-scale. Defaults to ``0.3``.
-    alpha : float, optional
-        Scale-mixture / tail-weight parameter (> 0). Smaller values give
-        heavier tails. Defaults to ``1.0``.
-    jitter : float, optional
-        Constant added to the diagonal. Defaults to ``1e-5``.
-
-    Returns
-    -------
-    numpy.ndarray, shape (n, n)
-        Symmetric positive-definite covariance matrix.
-    """
-    S = np.asarray(S, dtype=float)
-    n, d = S.shape
-
-    sq = np.sum(S**2, axis=1, keepdims=True)
-    K = sq + sq.T - 2.0 * (S @ S.T)
-    np.maximum(K, 0.0, out=K)
-
-    K /= 2.0 * alpha * rho**2
-    K += 1.0
-    K[:] = v2 * (K ** (-alpha))
-
-    idx = np.arange(n)
-    K[idx, idx] += jitter
-    return K
-
-
-def se_kernel(S, v2=1.0, rho=None, jitter=1e-5):
-    """Squared-exponential covariance matrix over locations.
-
-    Builds the ``n x n`` kernel matrix
-
-        K[i, j] = v2 * exp(-||S[i] - S[j]||^2 / (2 * rho^2))
-
-    plus ``jitter`` on the diagonal.
-
-    Parameters
-    ----------
-    S : array_like, shape (n, d)
-        Spatial coordinates of the ``n`` locations.
-    v2 : float, optional
-        Marginal variance (kernel amplitude). Defaults to ``1.0``.
-    rho : float or None, optional
-        Length-scale. If ``None`` (default) the median pairwise distance is
-        used.
-    jitter : float, optional
-        Constant added to the diagonal. Defaults to ``1e-5``.
-
-    Returns
-    -------
-    numpy.ndarray, shape (n, n)
-        Symmetric positive-definite covariance matrix.
-    """
-    S = np.asarray(S, dtype=float)
-    n, d = S.shape
-
-    sq = np.sum(S**2, axis=1, keepdims=True)
-    K = sq + sq.T - 2.0 * (S @ S.T)
-    np.maximum(K, 0.0, out=K)
-
-    if rho is None:
-        if n > 1:
-            dists = np.sqrt(K[np.triu_indices(n, k=1)])
-            rho = np.median(dists) if dists.size > 0 else 1.0
-        else:
-            rho = 1.0
-
-    K *= -1.0 / (2.0 * rho**2)
-    np.exp(K, out=K)
-    K *= v2
-
-    idx = np.arange(n)
-    K[idx, idx] += jitter
-    return K
 
 
 # ==========================================================================

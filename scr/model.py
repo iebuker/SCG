@@ -17,6 +17,7 @@ __all__ = [
     "compute_M",
     "extract_LK_at_i",
     "compute_Gamma_moments",
+    "xi_moment_terms",
     "fitted_from_moments",
     "update_eta",
     "update_Theta",
@@ -92,6 +93,35 @@ def extract_LK_at_i(C, i):
         The slice ``C[i]``.
     """
     return C[i, :, :]  # (L, K)
+
+
+def xi_moment_terms(
+    Y, mu_Theta, Sigma_Theta_list, mu_eta, Sigma_eta_list, mu_Xi, a_sigma, b_sigma
+):
+    """Quantities for the exact CAVI update of the Xi slices.
+
+    Returns
+    -------
+    M : torch.Tensor, shape (L, L)
+        ``sum_g E[1/sigma_g^2] E[theta_g theta_g^T]`` (see :func:`compute_M`).
+    Me : torch.Tensor, shape (n, K, K)
+        ``E[eta_i eta_i^T] = Sigma_eta_i + mu_eta_i mu_eta_i^T``.
+    Yw : torch.Tensor, shape (n, L)
+        ``sum_g E[1/sigma_g^2] y_ig mu_Theta[g, r]``.
+    C : torch.Tensor, shape (n, L, K)
+        ``C[i] = M @ mu_Xi[i] @ Me[i]``. For slice (r, k) the per-spot
+        precision is ``alpha_i = M[r, r] Me[i, k, k]`` and the linear term is
+        ``b_i = mu_eta[i, k] Yw[i, r] - (C[i, r, k] - M[r, r] Me[i, k, k] mu_Xi[i, r, k])``.
+        After a slice changes by ``delta``, ``C`` is updated by
+        ``C[i] += outer(M[:, r], delta_i Me[i, k, :])``.
+    """
+    M = compute_M(mu_Theta, Sigma_Theta_list, a_sigma, b_sigma)
+    Sig_e = torch.stack(Sigma_eta_list, dim=0)
+    Me = Sig_e + mu_eta[:, :, None] * mu_eta[:, None, :]
+    e_sig = a_sigma / b_sigma
+    Yw = (Y * e_sig[None, :]) @ mu_Theta
+    C = torch.einsum("rs,isk,ikj->irj", M, mu_Xi, Me)
+    return M, Me, Yw, C
 
 
 def compute_Gamma_moments(mu_eta, Sigma_eta_list, mu_Xi, var_Xi):
@@ -252,31 +282,43 @@ def update_eta(
         PriorPrec = prior_prec
         assert PriorPrec.shape == (K, K)
 
-    mu_eta = torch.zeros(n, K, device=device, dtype=dtype)
-    Sigma_eta_list = [None] * n
-
     I_K = torch.eye(K, device=device, dtype=dtype)
 
-    for i in range(n):
-        mu_Xi_i = extract_LK_at_i(mu_Xi, i)  # (L, K)
-        v_lk = extract_LK_at_i(var_Xi, i)  # (L, K)
+    # All spots at once: Prec_i = PriorPrec + mu_Xi_i^T M mu_Xi_i
+    #                            + diag(diag(M) @ var_Xi_i) + 1e-8 I
+    Prec = torch.einsum("ilk,lm,imj->ikj", mu_Xi, M, mu_Xi)  # (n, K, K)
+    trow = torch.einsum("l,ilk->ik", diag_M, var_Xi)  # (n, K)
+    Prec = Prec + PriorPrec + 1e-8 * I_K
+    Prec.diagonal(dim1=1, dim2=2).add_(trow)
+    Prec = 0.5 * (Prec + Prec.transpose(1, 2))
 
-        S = mu_Xi_i.T @ M @ mu_Xi_i  # (K, K)
-        trow = diag_M @ v_lk  # (K,)
-        S = S.clone()
-        S[torch.arange(K), torch.arange(K)] += trow
+    # Sigma_i = Prec_i^{-1} by one batched solve. As in solve_spd, spots whose
+    # solve fails get diagonal jitter 1e-10, then 1e-9.
+    I_b = I_K.expand(n, K, K)
+    Sigma, info = torch.linalg.solve_ex(Prec, I_b)
+    bad = info != 0
+    eps = 1e-10
+    tries = 1
+    while bool(bad.any()):
+        if tries >= 3:
+            raise RuntimeError(
+                f"update_eta: precision solve failed for {int(bad.sum())} spots"
+            )
+        P_bad = Prec[bad] + eps * I_K
+        S_bad, info_bad = torch.linalg.solve_ex(P_bad, I_K.expand(P_bad.shape[0], K, K))
+        idx = torch.nonzero(bad).squeeze(1)
+        ok = info_bad == 0
+        Sigma[idx[ok]] = S_bad[ok]
+        bad = torch.zeros_like(bad)
+        bad[idx[~ok]] = True
+        eps *= 10.0
+        tries += 1
 
-        Prec = PriorPrec + S + 1e-8 * I_K
-        Prec = 0.5 * (Prec + Prec.T)
-
-        # Sigma_i = Prec^{-1}
-        Sigma_i, _ = solve_spd(Prec, I_K, jitter=1e-10, symmetrize=False)
-
-        rhs_L = mu_Theta.T @ (e_sig * Y[i, :])  # (L,)
-        mu_i = Sigma_i @ (mu_Xi_i.T @ rhs_L)  # (K,)
-
-        mu_eta[i, :] = mu_i
-        Sigma_eta_list[i] = Sigma_i
+    # mu_eta_i = Sigma_i mu_Xi_i^T mu_Theta^T diag(E[1/sigma^2]) y_i
+    rhs_L = (Y * e_sig[None, :]) @ mu_Theta  # (n, L)
+    v = torch.einsum("ilk,il->ik", mu_Xi, rhs_L)  # (n, K)
+    mu_eta = torch.einsum("ikj,ij->ik", Sigma, v)  # (n, K)
+    Sigma_eta_list = list(Sigma.unbind(0))
 
     return mu_eta, Sigma_eta_list
 
@@ -583,7 +625,6 @@ def update_xi(
     var_Xi,
     a_sigma,
     b_sigma,
-    m=30,
     jitter=1e-8,
 ):
     """
@@ -595,11 +636,18 @@ def update_xi(
 
         S = Kmat - Kmat (Kmat + diag(1/alpha))^{-1} Kmat,
 
-    and the posterior mean solves the same system. The marginal variances
-    ``diag(S)`` are obtained with a Hutchinson estimator using ``m``
-    Rademacher probe vectors (set ``m=0`` for the exact but ``O(n^3)``
-    dense diagonal). The mean solve and the Hutchinson solves share a single
-    factorisation of the working matrix.
+    and the posterior mean solves the same system. With the Cholesky factor
+    ``W = Kmat + diag(1/alpha) = L L^T``, the exact marginal variances are
+
+        diag(S) = diag(Kmat) - colsum( (L^{-1} Kmat) ** 2 ),
+
+    and the mean is ``Kmat b - Kmat W^{-1} Kmat b``; both reuse one
+    factorisation per slice.
+
+    The right-hand side uses the second moments E[theta_g theta_g^T] and
+    E[eta_i eta_i^T] in the terms that couple the slice to the other slices
+    (:func:`xi_moment_terms`), so each slice update is the exact CAVI
+    coordinate optimum.
 
     Parameters
     ----------
@@ -620,9 +668,6 @@ def update_xi(
         modified in place.
     a_sigma, b_sigma : torch.Tensor, shape (p,)
         Inverse-gamma posterior parameters of ``sigma^2``.
-    m : int, optional
-        Number of Hutchinson probe vectors for the marginal-variance
-        estimate. ``0`` selects the exact dense diagonal. Defaults to ``30``.
     jitter : float, optional
         Diagonal jitter added to the working matrix for a stable solve.
         Defaults to ``1e-8``.
@@ -634,9 +679,6 @@ def update_xi(
     var_Xi : torch.Tensor, shape (n, L, K)
         Updated variational marginal variances (the same tensor as the input).
     """
-    device = Y.device
-    dtype = Y.dtype
-
     n, p = Y.shape
     p2, L = mu_Theta.shape
     assert p2 == p
@@ -647,98 +689,45 @@ def update_xi(
     assert a_sigma.shape[0] == p and b_sigma.shape[0] == p
     assert Kmat.shape == (n, n)
 
-    # E[1/sigma_g^2]
-    e_sig = a_sigma / b_sigma  # (p,)
+    # Second-moment terms coupling the slices (exact CAVI); see xi_moment_terms.
+    Mth, Me, Yw, C = xi_moment_terms(
+        Y, mu_Theta, Sigma_Theta_list, mu_eta, Sigma_eta_list, mu_Xi, a_sigma, b_sigma
+    )
 
-    # ---- E[theta_{g,r}^2] (p x L) ----
-    E_theta2 = torch.empty(p, L, device=device, dtype=dtype)
-    for g in range(p):
-        d = torch.diagonal(Sigma_Theta_list[g])
-        E_theta2[g, :] = mu_Theta[g, :] ** 2 + d
-
-    # ---- E[eta_{i,k}^2] (n x K) ----
-    E_eta2 = torch.empty(n, K, device=device, dtype=dtype)
-    for i in range(n):
-        d = torch.diagonal(Sigma_eta_list[i])
-        E_eta2[i, :] = mu_eta[i, :] ** 2 + d
-
-    # Current fitted values & residual
-    fitted = fitted_from_moments(mu_Theta, mu_eta, mu_Xi)
-    R_base = Y - fitted
-
-    # s_theta2_all[r] = sum_g E[theta_{g,r}^2] * E[1/sigma_g^2]
-    s_theta2_all = E_theta2.T @ e_sig  # (L,)
-
-    # Hutchinson setup
-    m_eff = max(int(m), 0)
-    Z = None
-    KZ = None
-    if m_eff > 0:
-        # Rademacher probe vectors for the Hutchinson diagonal estimator
-        Z = (2 * torch.randint(0, 2, (n, m_eff), device=device) - 1).to(dtype)
-        KZ = Kmat @ Z  # (n, m_eff)
-
-    # Preallocate working matrix M = Kmat + (stuff on diag)
-    # We keep one copy of Kmat as M, and only overwrite its diagonal each iteration.
-    M = Kmat.clone()
-    base_diag = M.diagonal().clone()  # diag(Kmat) as baseline
+    # Working matrix W = Kmat + diag(...); only its diagonal changes per slice.
+    W = Kmat.clone()
+    base_diag = W.diagonal().clone()  # diag(Kmat) as baseline
 
     for k in range(K):
-        eta_k = mu_eta[:, k]  # (n,)
-        Eeta2k = E_eta2[:, k]  # (n,)
-
         for r in range(L):
-            theta_r = mu_Theta[:, r]  # (p,)
-            w_g = e_sig * theta_r  # (p,)
-            s_theta2 = s_theta2_all[r]
+            # per-spot precision alpha_i = M[r, r] E[eta_ik^2]; clamp as before
+            denom = torch.clamp(Mth[r, r] * Me[:, k, k], min=1e-12)
+            invAlpha = torch.clamp(1.0 / denom, max=1e12)  # (n,)
+            W.diagonal().copy_(base_diag + jitter + invAlpha)
 
-            # denominator for diagonal "noise" term; clamp to avoid overflow/underflow
-            denom = Eeta2k * s_theta2
-            denom = torch.clamp(denom, min=1e-12)
-            invAlpha = 1.0 / denom
-            invAlpha = torch.clamp(invAlpha, max=1e12)  # (n,)
-
-            # Build M = Kmat + diag(jitter + invAlpha) without torch.eye
-            diag_M = M.diagonal()
-            # diag(Kmat) + jitter + invAlpha
-            diag_M.copy_(base_diag + jitter + invAlpha)
-
-            # Right-hand side b = eta_k * (R_base @ w_g + correction)
-            tmp = R_base @ w_g  # (n,)
-            col = mu_Xi[:, r, k].clone()  # (n,) the current slice being updated
-            tmp = tmp + (col * eta_k) * torch.dot(theta_r, w_g)
-            bvec = eta_k * tmp  # (n,)
+            # right-hand side with second moments of Theta and eta
+            own = Mth[r, r] * Me[:, k, k] * mu_Xi[:, r, k]
+            bvec = mu_eta[:, k] * Yw[:, r] - (C[:, r, k] - own)  # (n,)
             Kb = Kmat @ bvec  # (n,)
 
-            # Solve once, reuse the factorization for speed
-            # The posterior mean needs M^{-1} Kb; Hutchinson needs M^{-1} KZ.
-            # Stacking both right-hand sides factorizes M a single time.
-            if m_eff > 0:
-                rhs = torch.cat([Kb.unsqueeze(-1), KZ], dim=1)  # (n, 1 + m_eff)
-                sol = torch.linalg.solve(M, rhs)  # (n, 1 + m_eff)
-                Ksol = Kmat @ sol  # (n, 1 + m_eff)
-                mvec = Kb - Ksol[:, 0]  # (n,)
-                # Hutchinson estimate of diag(S), S = K - K M^{-1} K
-                SZ = KZ - Ksol[:, 1:]  # (n, m_eff)
-                vdiag = (SZ * Z).mean(dim=1)  # (n,)
-            else:
-                y = torch.linalg.solve(M, Kb.unsqueeze(-1)).squeeze(-1)  # (n,)
-                mvec = Kb - Kmat @ y  # (n,)
-                # Exact but very expensive: S = K - K M^{-1} K
-                X = torch.linalg.solve(M, Kmat)  # (n, n)
-                S = Kmat - Kmat @ X
-                vdiag = torch.diagonal(S)
+            # One Cholesky factorisation per slice gives the mean and the exact
+            # marginal variances diag(S), S = K - K W^{-1} K.
+            Lw, info = torch.linalg.cholesky_ex(W)
+            extra = jitter
+            while int(info) != 0:
+                extra *= 10.0
+                W.diagonal().add_(extra)
+                Lw, info = torch.linalg.cholesky_ex(W)
+            mvec = Kb - Kmat @ torch.cholesky_solve(Kb.unsqueeze(-1), Lw).squeeze(-1)
+            A = torch.linalg.solve_triangular(Lw, Kmat, upper=False)  # L^{-1} K
+            vdiag = base_diag - (A * A).sum(0)
 
             # Variances must be non-negative; clamp numerical undershoot to 0.
             vdiag = torch.clamp(vdiag, min=0.0)
 
-            # Update fitted & residual only if mean changed
-            mu_old = col
-            delta = mvec - mu_old
-            if torch.linalg.norm(delta) > 0:
-                upd = torch.outer(delta * eta_k, theta_r)  # (n, p)
-                fitted.add_(upd)
-                R_base.sub_(upd)
+            # keep the coupling terms current for the next slice
+            delta = mvec - mu_Xi[:, r, k]
+            C += Mth[:, r][None, :, None] * (delta[:, None] * Me[:, k, :])[:, None, :]
 
             mu_Xi[:, r, k] = mvec
             var_Xi[:, r, k] = vdiag
@@ -751,7 +740,18 @@ def update_xi(
 # ============================================
 
 
-def cavi(Y, Kmat, init, max_iter=30, min_iter=10, tol=1e-3, verbose=True, m=100):
+def cavi(
+    Y,
+    Kmat,
+    init,
+    max_iter=30,
+    min_iter=10,
+    tol=1e-3,
+    verbose=True,
+    basis=None,
+    xi_store=None,
+    track_elbo=False,
+):
     """Run coordinate-ascent variational inference for the SCR model.
 
     Starting from ``init``, each iteration performs one full CAVI sweep,
@@ -775,8 +775,10 @@ def cavi(Y, Kmat, init, max_iter=30, min_iter=10, tol=1e-3, verbose=True, m=100)
         Observations. Must live on the same device/dtype as the ``init``
         tensors.
     Kmat : torch.Tensor, shape (n, n)
-        Spatial GP prior covariance over the ``n`` locations (e.g. from
-        :func:`scr.utils.se_kernel`). Same device/dtype as ``init``.
+        Spatial GP prior covariance over the ``n`` locations, from
+        :func:`scr.kernels.kernel_matrix` with the same kernel and
+        length-scale as the HSGP basis when used as the exact reference.
+        Same device/dtype as ``init``. Ignored when ``basis`` is given.
     init : dict
         Initial variational state. Required keys:
         ``mu_Theta`` (p, L), ``Sigma_Theta_list`` (list of (L, L)),
@@ -796,9 +798,18 @@ def cavi(Y, Kmat, init, max_iter=30, min_iter=10, tol=1e-3, verbose=True, m=100)
         Relative-change tolerance for the stopping rule. Defaults to ``1e-3``.
     verbose : bool, optional
         If ``True`` (default) print per-iteration diagnostics.
-    m : int, optional
-        Number of Hutchinson probe vectors passed to :func:`update_xi`.
-        Defaults to ``100``.
+    basis : scr.hsgp.HSGPBasis or None, optional
+        If given, the Xi fields use the HSGP approximation
+        (:func:`scr.hsgp.update_xi_hsgp`) and ``Kmat`` is ignored (it may be
+        ``None``). Defaults to ``None`` (exact GP with ``Kmat``).
+    xi_store : dict or None, optional
+        With ``basis``, receives the per-slice coefficient means and Cholesky
+        factors from the final sweep, for joint posterior draws of the fields.
+    track_elbo : bool or int, optional
+        With ``basis``, record the ELBO in ``trace["elbo"]`` (and the sweep
+        numbers in ``trace["elbo_iter"]``; see :func:`scr.elbo.elbo_hsgp`).
+        ``True`` records every sweep; an integer ``k`` records every ``k``-th
+        sweep and the last one. Defaults to ``False``.
 
     Returns
     -------
@@ -839,6 +850,7 @@ def cavi(Y, Kmat, init, max_iter=30, min_iter=10, tol=1e-3, verbose=True, m=100)
         b0 = init["b0"]
         prior_prec = init.get("prior_prec", None)
 
+        _store = {}
         trace = {
             "iter": [],
             "L2_rel": [],
@@ -899,20 +911,36 @@ def cavi(Y, Kmat, init, max_iter=30, min_iter=10, tol=1e-3, verbose=True, m=100)
             )
 
             # xi
-            mu_Xi, var_Xi = update_xi(
-                Y,
-                Kmat,
-                mu_Theta,
-                Sigma_Theta_list,
-                mu_eta,
-                Sigma_eta_list,
-                mu_Xi,
-                var_Xi,
-                a_sigma,
-                b_sigma,
-                m=m,
-                jitter=1e-8,
-            )
+            if basis is None:
+                mu_Xi, var_Xi = update_xi(
+                    Y,
+                    Kmat,
+                    mu_Theta,
+                    Sigma_Theta_list,
+                    mu_eta,
+                    Sigma_eta_list,
+                    mu_Xi,
+                    var_Xi,
+                    a_sigma,
+                    b_sigma,
+                    jitter=1e-8,
+                )
+            else:
+                from .hsgp import update_xi_hsgp
+
+                mu_Xi, var_Xi = update_xi_hsgp(
+                    Y,
+                    basis,
+                    mu_Theta,
+                    Sigma_Theta_list,
+                    mu_eta,
+                    Sigma_eta_list,
+                    mu_Xi,
+                    var_Xi,
+                    a_sigma,
+                    b_sigma,
+                    store=xi_store if xi_store is not None else _store,
+                )
 
             # sigma
             a_sigma, b_sigma = update_sigma(
@@ -971,22 +999,39 @@ def cavi(Y, Kmat, init, max_iter=30, min_iter=10, tol=1e-3, verbose=True, m=100)
             trace["d_xi"].append(d_xi)
             trace["d_sigma"].append(d_sigma)
             trace["max_delta"].append(max_delta)
-
             # stopping rule: need 3 consecutive iters with agg_metric <= tol (and it >= min_iter)
+            stop = False
             if it >= min_iter:
                 if agg_metric <= tol:
                     num_good += 1
                 else:
                     num_good = 0  # reset if condition is broken
+                stop = num_good >= 3
 
-                if num_good >= 3:
-                    if verbose:
-                        print(
-                            f">> stopping at iter {it} because agg_metric <= tol "
-                            f"for {num_good} consecutive iterations "
-                            f"(agg_metric={agg_metric:.3e}, tol={tol}, min_iter={min_iter})"
-                        )
-                    break
+            if track_elbo and basis is not None:
+                every = 1 if track_elbo is True else max(int(track_elbo), 1)
+                if it % every == 0 or it == max_iter or stop:
+                    from .elbo import elbo_hsgp
+
+                    st = dict(
+                        mu_Theta=mu_Theta, Sigma_Theta_list=Sigma_Theta_list,
+                        mu_eta=mu_eta, Sigma_eta_list=Sigma_eta_list, mu_Xi=mu_Xi,
+                        var_Xi=var_Xi, a_phi=a_phi, b_phi=b_phi, a_delta=a_delta,
+                        b_delta=b_delta, a_delta_prior=a_delta_prior, a_sigma=a_sigma,
+                        b_sigma=b_sigma, a0=a0, b0=b0, nu=nu,
+                    )
+                    store_now = xi_store if xi_store is not None else _store
+                    trace.setdefault("elbo", []).append(elbo_hsgp(Y, st, basis, store_now))
+                    trace.setdefault("elbo_iter", []).append(it)
+
+            if stop:
+                if verbose:
+                    print(
+                        f">> stopping at iter {it} because agg_metric <= tol "
+                        f"for {num_good} consecutive iterations "
+                        f"(agg_metric={agg_metric:.3e}, tol={tol}, min_iter={min_iter})"
+                    )
+                break
 
         params = {
             "mu_eta": mu_eta,
