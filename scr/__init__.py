@@ -33,6 +33,7 @@ from .utils import (
     to_numpy,
 )
 from . import elbo, hsgp, kernels
+from .heldout import ebh_qvalues, identify_scgs
 from .hsgp import HSGPBasis, select_lengthscale
 
 __version__ = "0.2.0"
@@ -61,6 +62,8 @@ __all__ = [
     "rv_coefficient",
     "simulate_data_cov",
     "classify_edges",
+    "identify_scgs",
+    "ebh_qvalues",
     "to_numpy",
     "sample_theta",
     "sample_xi",
