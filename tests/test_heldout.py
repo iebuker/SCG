@@ -8,11 +8,9 @@ import scr
 INIT = dict(L=4, K=4, a_delta=(2.1, 3.1), b_delta=1.0, a0=2.0, b0=1.0, nu=3.0)
 
 
-def _run(frac, seed):
-    """The calls on the preprint's simulation, and which correlations vary."""
-    Y, S, info = scr.simulate_data_cov(
-        N=1600, p=10, seed=seed, frac_genes_spatial=frac, frac_genes_const=1 - frac
-    )
+def _run(null):
+    """The calls on gene modules, and which pairs are SCGs."""
+    Y, S, truth = scr.simulate_modules(2500, p=31, seed=0, null=null)
     scr.set_seed(0)
     res = scr.identify_scgs(
         torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE),
@@ -21,9 +19,7 @@ def _run(frac, seed):
         ell=0.6,
         cavi_kwargs={"max_iter": 40},
     )
-    R = np.array([scr.cov2cor(C) for C in info["Sigma_array"]])
-    g, h = np.triu_indices(10, 1)
-    return res, R[:, g, h].std(0) > 1e-6
+    return res, truth["is_scg"]
 
 
 def test_ebh_matches_definition():
@@ -34,15 +30,15 @@ def test_ebh_matches_definition():
 
 def test_finds_signal_without_false_calls():
     """Some true pairs are called and no others."""
-    res, truth = _run(0.4, 0)
+    res, truth = _run(False)
     assert truth.any()
     assert (res["scg"] & truth).any()
     assert not (res["scg"] & ~truth).any()
 
 
 def test_no_calls_when_correlation_is_constant():
-    """No pair is called when no gene loads on a spatial curve."""
-    res, truth = _run(0.0, 1)
+    """No pair is called when every curve is constant."""
+    res, truth = _run(True)
     assert not truth.any()
     assert not res["scg"].any()
 

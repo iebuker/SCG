@@ -28,7 +28,6 @@ __all__ = [
     "half_range",
     "hsgp_rules",
     "min_valid_lengthscale",
-    "lengthscale_diagnostic",
     "smallest_lengthscale",
     "correlation_at",
     "tiled_covariances",
@@ -114,14 +113,6 @@ def min_valid_lengthscale(S_half, c, m, kernel="matern32"):
     p = _check(kernel)
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     return p["k_m"] * np.asarray(c, dtype=float) * S_half / np.asarray(m, dtype=float)
-
-
-def lengthscale_diagnostic(ell, S_half, c, m, kernel="matern32", tol=0.01):
-    """Whether ell / S_d + tol >= k_m c_d / m_d on every axis (Sect. 4.5). It
-    checks m given c, not c itself."""
-    S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
-    ell_min = min_valid_lengthscale(S_half, c, m, kernel)
-    return bool(np.all(ell / S_half + tol >= ell_min / S_half))
 
 
 def smallest_lengthscale(S_half, kernel="matern32", max_m=30):

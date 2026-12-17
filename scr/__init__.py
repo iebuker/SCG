@@ -1,9 +1,5 @@
 """Spatial covariance regression (SCR) and spatially co-expressed genes (SCGs)."""
 
-from .analysis import (
-    cov2cor,
-    simulate_data_cov,
-)
 from .model import (
     cavi,
     compute_Gamma_moments,
@@ -19,6 +15,7 @@ from .model import (
 from .utils import (
     DEVICE,
     DTYPE,
+    cov2cor,
     frob,
     frob_array,
     l2,
@@ -52,7 +49,6 @@ __all__ = [
     "cavi",
     "scr_init",
     "cov2cor",
-    "simulate_data_cov",
     "simulate_modules",
     "identify_scgs",
     "correlation_surfaces",

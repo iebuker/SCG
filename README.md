@@ -49,7 +49,7 @@ import scr
 scr.set_seed(0)
 
 # 1. data + spatial coordinates
-Y, S, info = scr.simulate_data_cov(N=10000, p=10, seed=0)
+Y, S, truth = scr.simulate_modules(5041, p=40, seed=0)
 
 # 2. sparse-PCA warm start, with L = K = round(3 log p)
 L = K = int(np.round(3 * np.log(Y.shape[1])))
@@ -60,42 +60,30 @@ init = scr.scr_init(Y, L=L, K=K, a_delta=(2.1, 3.1),
 Y_t = torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE)
 sel = scr.select_lengthscale(Y_t, S, init)
 fit = sel["fit"]
+
+# 4. correlations at every spot, (n, pairs), pairs as in np.triu_indices(p, 1)
+sd, rho = scr.correlation_surfaces(fit["params"])
+
+# 5. SCGs: e-value, p-value, q-value and call for every pair
+priors = dict(L=L, K=K, a_delta=(2.1, 3.1), b_delta=1.0, a0=2.0, b0=1.0, nu=3.0)
+calls = scr.identify_scgs(Y_t, S, priors, params=fit["params"], alpha=0.1)
 ```
+
+The lengthscale and the basis are chosen from the data. To set them yourself:
+
+```python
+basis = scr.HSGPBasis(S, 0.5, m="auto", c=2.0)   # lengthscale 0.5, a wider box
+fit = scr.cavi(Y_t, None, init, basis=basis)
+calls = scr.identify_scgs(Y_t, S, priors, ell=0.5, basis_kwargs=dict(c=2.0))
+```
+
+`m` is the number of basis functions per axis and `c` the half-width of the box over
+the half-range of the coordinates. `"auto"` gives the minimum of Riutort-Mayol et al.
+(2023), with `c` at least 1.5; a smaller value gives a warning.
 
 The exact GP remains available as a reference for small datasets: pass
 `scr.kernels.kernel_matrix(S, ell=sel["ell"], kernel="matern32")` (as a tensor)
 to `scr.cavi` in place of `basis`.
-
-## Simulation study
-
-One job per simulated dataset of gene modules, on a GPU node, from `pipeline/`. The
-settings are in `settings.py`.
-
-```bash
-pip install h5py
-cd pipeline
-sbatch run_one.sh 5041 0               # number of spots, seed
-sbatch --array=1-20 run_one.sh 40000   # seeds 1 to 20
-```
-
-| step | writes to `runs/n<N>_seed<SEED>/` | contents |
-|---|---|---|
-| `simulate.py` | `data.h5` | expression, coordinates and the truth |
-| `fit.py` | `fit.h5` | the fit to all spots: basis, starting values, variational parameters, trace, correlation surfaces |
-| `identify.py` | `calls.h5` | the SCG calls and everything about the two half fits |
-| `assess.py` | `pairs.csv`, `genes.csv`, `columns.csv`, `summary.csv` | comparison with the truth |
-| `collect.py` | `runs/summary.csv`, `runs/pairs.csv` | all finished datasets together: `python collect.py runs` |
-
-Each dataset in the HDF5 files names its axes in the attribute `dims`. R reads them in
-reverse and counts from 1, while the stored indices count from 0:
-
-```r
-library(rhdf5)
-h5ls("data.h5")
-rho <- t(h5read("data.h5", "rho"))      # spot x pair
-pairs <- t(h5read("data.h5", "pairs")) + 1
-h5readAttributes("fit.h5", "/")         # settings, commit, time, memory
-```
 
 ## Tests
 

@@ -78,7 +78,7 @@ The fields $\Xi$ have Matérn 3/2 Gaussian-process priors, approximated with a H
 1. estimates the length-scale from the data, by fitting the squared kernel to the correlation by lag of Ledoit–Wolf covariance matrices computed on tiles of the slide (after [Fox & Dunson, 2015](https://jmlr.org/papers/v16/fox15a.html), Appendix C);
 2. sets the boundary factor and the number of basis functions per axis by the rules of Riutort-Mayol et al. (2023), with a boundary factor of at least 1.5;
 3. fits the model by coordinate-ascent variational inference (CAVI), for 500 sweeps by default (`max_iter`);
-4. refits with five more basis functions per axis and reports whether the fitted correlation surfaces changed.
+4. with `extra_m=5`, refits with five more basis functions per axis and reports whether the fitted correlation surfaces changed.
 
 The exact GP is kept as a reference for small datasets: `scr.kernels.kernel_matrix` builds the prior covariance with the same kernel and length-scale, to be passed to `scr.cavi` in place of the basis.
 

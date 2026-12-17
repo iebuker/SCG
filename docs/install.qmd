@@ -30,7 +30,7 @@ scr.set_seed(123)
 ### 2. Data & initialization
 
 ```python
-Y, S, info = scr.simulate_data_cov(N=10000, p=10)
+Y, S, truth = scr.simulate_modules(5041, p=40, seed=0)
 
 L = K = int(np.round(3 * np.log(Y.shape[1])))
 init = scr.scr_init(Y, L=L, K=K, a_delta=(2.1, 3.1), b_delta=1.0,
@@ -39,7 +39,7 @@ init = scr.scr_init(Y, L=L, K=K, a_delta=(2.1, 3.1), b_delta=1.0,
 
 ### 3. Fit
 
-`scr.select_lengthscale` estimates the Matérn 3/2 length-scale from the data, builds the HSGP basis, fits the model by CAVI, and checks that adding basis functions does not change the fitted correlation surfaces.
+`scr.select_lengthscale` estimates the Matérn 3/2 length-scale from the data, builds the HSGP basis and fits the model by CAVI.
 
 ```python
 sel = scr.select_lengthscale(

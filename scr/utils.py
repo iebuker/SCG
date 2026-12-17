@@ -1,5 +1,5 @@
-"""Device and dtype defaults, seeding, a jittered SPD solve and conversion to
-NumPy."""
+"""Device and dtype defaults, seeding, a jittered SPD solve, and conversion to
+NumPy and to correlations."""
 
 import random
 
@@ -19,6 +19,7 @@ __all__ = [
     "l2",
     "set_seed",
     "to_numpy",
+    "cov2cor",
 ]
 
 
@@ -88,3 +89,15 @@ def to_numpy(x):
         return np.array([to_numpy(xx) for xx in x])
     else:
         return x
+
+
+def cov2cor(Sigma):
+    """R_jk = Sigma_jk / sqrt(Sigma_jj Sigma_kk), (p, p)."""
+    Sigma = np.asarray(Sigma, dtype=float)
+    d = np.sqrt(np.diag(Sigma))
+    d[d <= 0] = np.inf
+    R = Sigma.copy()
+    R /= d[np.newaxis, :]
+    R /= d[:, np.newaxis]
+    R = np.clip(R, -1.0, 1.0)
+    return R
