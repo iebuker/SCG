@@ -33,6 +33,7 @@ from .utils import (
     to_numpy,
 )
 from . import elbo, hsgp, kernels
+from .simulate import simulate_modules
 from .heldout import ebh_qvalues, identify_scgs
 from .hsgp import HSGPBasis, select_lengthscale
 
@@ -61,6 +62,7 @@ __all__ = [
     "cov2cor",
     "rv_coefficient",
     "simulate_data_cov",
+    "simulate_modules",
     "classify_edges",
     "identify_scgs",
     "ebh_qvalues",
