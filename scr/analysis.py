@@ -1,4 +1,3 @@
-import math
 
 import numpy as np
 
@@ -6,7 +5,6 @@ from .utils import to_numpy
 
 __all__ = [
     "cov2cor",
-    "rv_coefficient",
     "simulate_data_cov",
     "classify_edges",
 ]
@@ -38,28 +36,6 @@ def cov2cor(Sigma):
     R /= d[:, np.newaxis]
     R = np.clip(R, -1.0, 1.0)
     return R
-
-
-def rv_coefficient(A, B):
-    """Compute RV coefficient between two matrices.
-
-    Parameters
-    ----------
-    A, B : array_like, shape (p, p)
-        Symmetric matrices.
-
-    Returns
-    -------
-    float
-        RV coefficient in ``[0, 1]``; ``numpy.nan`` if either matrix is zero.
-    """
-    A = np.asarray(A, dtype=float)
-    B = np.asarray(B, dtype=float)
-    num = np.sum(A * B)
-    denom = math.sqrt(np.sum(A * A) * np.sum(B * B))
-    if denom <= 0:
-        return np.nan
-    return num / denom
 
 
 def simulate_data_cov(
