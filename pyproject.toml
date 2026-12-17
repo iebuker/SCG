@@ -35,6 +35,9 @@ test = ["pytest>=7"]
 where = ["."]
 include = ["scr*"]
 
+[tool.ruff.lint]
+ignore = ["E402"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

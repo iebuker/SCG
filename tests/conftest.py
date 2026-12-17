@@ -1,3 +1,5 @@
+"""Data shared by the tests."""
+
 import numpy as np
 import pytest
 import torch
@@ -24,8 +26,19 @@ def simulate(n_side=20, p=10, ell=0.4, seed=0):
 
 @pytest.fixture(scope="session")
 def data():
+    """Y, S and an initial state with L = K = 3."""
     Y, S = simulate()
     np.random.seed(0)
-    init = scr.scr_init(Y, L=3, K=3, a_delta=(2.1, 3.1), b_delta=1.0, a0=2.0, b0=1.0, nu=3.0,
-                        device=scr.DEVICE, dtype=scr.DTYPE)
+    init = scr.scr_init(
+        Y,
+        L=3,
+        K=3,
+        a_delta=(2.1, 3.1),
+        b_delta=1.0,
+        a0=2.0,
+        b0=1.0,
+        nu=3.0,
+        device=scr.DEVICE,
+        dtype=scr.DTYPE,
+    )
     return torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE), S, init

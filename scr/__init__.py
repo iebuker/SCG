@@ -1,3 +1,5 @@
+"""Spatial covariance regression (SCR) and spatially co-expressed genes (SCGs)."""
+
 from .analysis import (
     classify_edges,
     cov2cor,
