@@ -40,8 +40,8 @@ class HSGPBasis:
 
     m (functions per axis) and c (box half-width over the half-range of S) take a
     number or one per axis; None gives the minimum of scr.kernels.hsgp_rules, plus
-    extra_m functions for m. edge_margin enters that rule only. prune_tol drops the
-    functions whose prior variance is below prune_tol times the largest.
+    extra_m functions for m. prune_tol drops the functions whose prior variance is
+    below prune_tol times the largest.
 
     Phi (n, m) and prior_var (m,) are the basis and s; m_d and c_d the sizes used;
     ell_min the smallest lengthscale they represent; valid whether ell passes
@@ -55,7 +55,6 @@ class HSGPBasis:
         kernel="matern52",
         m=None,
         c=None,
-        edge_margin=2.0,
         sigma2=1.0,
         extra_m=0,
         prune_tol=None,
@@ -66,7 +65,7 @@ class HSGPBasis:
         dtype = DTYPE if dtype is None else dtype
         S = np.asarray(S, dtype=float)
         center, S_half = half_range(S)
-        c_rule, m_rule = hsgp_rules(S_half, ell, kernel, edge_margin)
+        c_rule, m_rule = hsgp_rules(S_half, ell, kernel)
         c_d = (
             c_rule
             if c is None
@@ -102,12 +101,7 @@ class HSGPBasis:
         self.Phi = torch.as_tensor(phi1 * phi2, device=device, dtype=dtype)
         self.prior_var = torch.as_tensor(prior, device=device, dtype=dtype)
         self.m = self.Phi.shape[1]
-        self.ell, self.kernel, self.sigma2, self.edge_margin = (
-            ell,
-            kernel,
-            sigma2,
-            edge_margin,
-        )
+        self.ell, self.kernel, self.sigma2 = ell, kernel, sigma2
         self.m_d, self.c_d, self.S_half, self.Lbox, self.center = (
             m_d,
             c_d,
@@ -221,7 +215,6 @@ def select_lengthscale(
     *,
     kernel="matern52",
     max_m=30,
-    edge_margin=2.0,
     cavi_kwargs=None,
     extra_m=5,
     sigma2=1.0,
@@ -253,7 +246,7 @@ def select_lengthscale(
         return_details=True,
         **(acf_kwargs or {}),
     )
-    lo = smallest_lengthscale(S_half, kernel, max_m, edge_margin)
+    lo = smallest_lengthscale(S_half, kernel, max_m)
     hi = float(S_half.max())
     ell = float(min(max(ell_v, lo), hi))
     if verbose:
@@ -268,7 +261,7 @@ def select_lengthscale(
             flush=True,
         )
 
-    basis = HSGPBasis(S, ell, kernel=kernel, sigma2=sigma2, edge_margin=edge_margin)
+    basis = HSGPBasis(S, ell, kernel=kernel, sigma2=sigma2)
     out, secs = _timed_fit(Y, init, basis, cavi_kwargs)
     if verbose:
         print(
@@ -293,7 +286,6 @@ def select_lengthscale(
             kernel=kernel,
             sigma2=sigma2,
             extra_m=extra_m,
-            edge_margin=edge_margin,
         )
         out_b, secs = _timed_fit(Y, init, basis_b, cavi_kwargs)
         n = S.shape[0]
