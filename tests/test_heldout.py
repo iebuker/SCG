@@ -16,8 +16,9 @@ def _run(frac, seed):
     scr.set_seed(0)
     res = scr.identify_scgs(
         torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE),
-        scr.HSGPBasis(S, 0.6),
+        S,
         INIT,
+        ell=0.6,
         cavi_kwargs={"max_iter": 40},
     )
     R = np.array([scr.cov2cor(C) for C in info["Sigma_array"]])
@@ -44,3 +45,36 @@ def test_no_calls_when_correlation_is_constant():
     res, truth = _run(0.0, 1)
     assert not truth.any()
     assert not res["scg"].any()
+
+
+def test_held_out_expression_does_not_reach_the_fit():
+    """Changing the expression of D0 leaves the lengthscale and fit from D1 unchanged,
+    and changes the other half's."""
+    Y, S, _ = scr.simulate_modules(2500, seed=0)
+    first = np.random.default_rng(0).permutation(len(Y))[: len(Y) // 2]
+    Y2 = Y.copy()
+    Y2[first] = np.random.default_rng(1).permutation(Y2[first])
+    ells, fits, cavi = [], [], scr.heldout.cavi
+    for data in (Y, Y2):
+        seen = []
+
+        def record(*args, **kwargs):
+            seen.append(cavi(*args, **kwargs))
+            return seen[-1]
+
+        scr.heldout.cavi = record
+        try:
+            scr.set_seed(0)
+            res = scr.identify_scgs(
+                torch.as_tensor(data, device=scr.DEVICE, dtype=scr.DTYPE),
+                S,
+                INIT,
+                cavi_kwargs={"max_iter": 2},
+                seed=0,
+            )
+        finally:
+            scr.heldout.cavi = cavi
+        ells.append([h["ell"] for h in res.attrs["halves"]])
+        fits.append([f["params"]["mu_Xi"] for f in seen])
+    assert ells[0][0] == ells[1][0] and torch.equal(fits[0][0], fits[1][0])
+    assert ells[0][1] != ells[1][1] and not torch.equal(fits[0][1], fits[1][1])

@@ -12,7 +12,10 @@ one covariance for all spots. E averages U and its value with D0 and D1 swapped
 (Wasserman, Ramdas and Balakrishnan, 2020, eq. 10). Under the null E has mean at
 most 1 when the predicted SDs are right up to a constant per gene, so
 P(E >= 1 / alpha) <= alpha. Pairs are selected by e-BH (Wang and Ramdas, 2022),
-which needs no assumption on the dependence between pairs."""
+which needs no assumption on the dependence between pairs.
+
+The lengthscale, the basis, the starting values and the fit for D0 all come from
+the expression of D1 alone; only the coordinates of D0 are used before the test."""
 
 import copy
 
@@ -20,6 +23,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from .hsgp import HSGPBasis, clipped_lengthscale
 from .model import cavi, scr_init
 
 __all__ = ["identify_scgs", "ebh_qvalues"]
@@ -87,9 +91,12 @@ def _log_ratio(Y, Phi, params, store, iu, chunk):
 
 def identify_scgs(
     Y,
-    basis,
+    S,
     init_kwargs,
     *,
+    ell=None,
+    kernel="matern32",
+    basis_kwargs=None,
     params=None,
     cavi_kwargs=None,
     alpha=0.1,
@@ -97,21 +104,43 @@ def identify_scgs(
     gene_names=None,
     chunk=1000,
 ):
-    """SCGs of the tensor Y (n, p), one row per pair: log_e, p_value = min(1, 1 / E), q_value
-    and scg = (q_value <= alpha).
+    """SCGs of the tensor Y (n, p), one row per pair: log_e, q_value,
+    p_value = min(1, 1 / E) and scg = (q_value <= alpha).
 
-    basis is the HSGP basis at all n spots, init_kwargs the arguments of
-    scr.scr_init other than Y, and cavi_kwargs goes to scr.cavi. seed draws the
-    split. With params, the fit to all spots, spatial_sd is the SD over spots of the
-    fitted correlation: an effect size, not used in the decision. chunk spots are
-    processed at a time."""
+    S: (n, 2). ell=None estimates the lengthscale from each training half
+    (scr.hsgp.clipped_lengthscale); a number, fixed in advance, is used for both.
+    init_kwargs holds the arguments of scr.scr_init other than Y, basis_kwargs those
+    of scr.HSGPBasis (m, c) and cavi_kwargs goes to scr.cavi. seed draws the split.
+    attrs["halves"] records ell, c and m of the two fits.
+
+    With params, the fit to all spots, spatial_sd is the SD over spots of the fitted
+    correlation: an effect size, not used in the decision. chunk spots are processed
+    at a time."""
     n, p = Y.shape
+    S = np.asarray(S, dtype=float)
     iu = torch.triu_indices(p, p, 1, device=Y.device)
     perm = torch.as_tensor(np.random.default_rng(seed).permutation(n), device=Y.device)
     folds = perm[: n // 2], perm[n // 2 :]
-    log_r = []
+    log_r, halves = [], []
     with torch.no_grad():
         for test, train in (folds, folds[::-1]):
+            S_train = S[train.cpu().numpy()]
+            ell_half = (
+                clipped_lengthscale(Y[train], S_train, kernel)[0]
+                if ell is None
+                else float(ell)
+            )
+            basis = HSGPBasis(
+                S,
+                ell_half,
+                kernel=kernel,
+                device=Y.device,
+                dtype=Y.dtype,
+                **(basis_kwargs or {}),
+            )
+            halves.append(
+                dict(ell=ell_half, c=basis.c_d.tolist(), m=basis.m_d.tolist())
+            )
             half = copy.copy(basis)
             half.Phi = basis.Phi[train]
             init = scr_init(
@@ -158,4 +187,5 @@ def identify_scgs(
                 ]
             )
             out["spatial_sd"] = rho.std(0).cpu().numpy()
+    out.attrs["halves"] = halves
     return out
