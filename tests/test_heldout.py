@@ -1,0 +1,37 @@
+"""Held-out SCG identification: q-values, a signal case and a null case."""
+
+import numpy as np
+import torch
+
+import scr
+
+INIT = dict(L=4, K=4, a_delta=(2.1, 3.1), b_delta=1.0, a0=2.0, b0=1.0, nu=3.0)
+
+
+def _run(frac, seed):
+    Y, S, info = scr.simulate_data_cov(N=1600, p=10, seed=seed, frac_genes_spatial=frac,
+                                       frac_genes_const=1 - frac)
+    scr.set_seed(0)
+    res = scr.identify_scgs(torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE),
+                            scr.HSGPBasis(S, 0.6), INIT, cavi_kwargs={"max_iter": 40})
+    R = np.array([scr.cov2cor(C) for C in info["Sigma_array"]])
+    g, h = np.triu_indices(10, 1)
+    return res, R[:, g, h].std(0) > 1e-6
+
+
+def test_ebh_matches_definition():
+    e = np.array([1000.0, 30.0, 0.5, 2.0])
+    np.testing.assert_allclose(scr.ebh_qvalues(np.log(e)), [0.004, 4 / 60, 1.0, 4 / 6])
+
+
+def test_finds_signal_without_false_calls():
+    res, truth = _run(0.4, 0)
+    assert truth.any()
+    assert (res["scg"] & truth).any()
+    assert not (res["scg"] & ~truth).any()
+
+
+def test_no_calls_when_correlation_is_constant():
+    res, truth = _run(0.0, 1)
+    assert not truth.any()
+    assert not res["scg"].any()
