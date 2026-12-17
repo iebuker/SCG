@@ -4,15 +4,15 @@ lengthscale.
 Sizing follows Riutort-Mayol et al. (2023, Sect. 4.3.1), per axis d, with S_d
 the half-range of the coordinates and the box [-c_d S_d, c_d S_d]:
 
-    m_d >= k_m c_d / (ell / S_d),  c_d >= max(k_c ell / S_d, 1.2)
+    m_d >= k_m c_d / (ell / S_d),  c_d >= max(k_c ell / S_d, 1.5)
 
     se        k_m = 1.75   k_c = 3.2   (eqs. 18-19)
     matern52  k_m = 2.65   k_c = 4.1   (eqs. 20-21)
     matern32  k_m = 3.42   k_c = 4.5   (eqs. 22-23)
 
-The minimum c is calibrated on the covariance function as a whole. The basis is
-zero on the boundary of the box, so the prior variance is lowest at the outermost
-spots; a larger c raises it."""
+The paper's floor for c is 1.2 and is raised to C_MIN = 1.5 here. The basis is zero
+on the boundary of the box, so the prior variance is lowest at the outermost spots;
+a larger c raises it."""
 
 import math
 import warnings
@@ -42,7 +42,9 @@ KERNELS = {
     "matern52": dict(nu=2.5, k_m=2.65, k_c=4.1),
     "matern32": dict(nu=1.5, k_m=3.42, k_c=4.5),
 }
-C_MIN = 1.2
+# The paper's floor for c is 1.2. In 2D that loses up to 0.50 of the matern52 prior
+# variance at the corners of the data (near ell / S = 0.3); 1.5 loses up to 0.09.
+C_MIN = 1.5
 
 
 def _check(kernel):
@@ -99,7 +101,7 @@ def half_range(S):
 
 def hsgp_rules(S_half, ell, kernel="matern52"):
     """The minimum c and m per axis at this lengthscale:
-    c_d = max(k_c ell / S_d, 1.2), m_d = ceil(k_m c_d S_d / ell)."""
+    c_d = max(k_c ell / S_d, 1.5), m_d = ceil(k_m c_d S_d / ell)."""
     p = _check(kernel)
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     c = np.maximum(p["k_c"] * ell / S_half, C_MIN)
