@@ -16,10 +16,10 @@ WIDE = 2.25  # a box wide enough that its zero boundary does not matter
 
 @pytest.mark.parametrize(
     "kernel, c, m",
-    [("se", 1.28, 6), ("matern32", 1.8, 16), ("matern52", 1.64, 11)],
+    [("se", 1.5, 7), ("matern32", 1.8, 16), ("matern52", 1.64, 11)],
 )
 def test_sizes_are_the_minimum(kernel, c, m):
-    """c and m at ell / S = 0.4 from Riutort-Mayol et al. (2023, eqs. 18-23)."""
+    """c and m at ell / S = 0.4 from Riutort-Mayol et al. (2023, eqs. 18-23), c >= 1.5."""
     S = np.array([[-1.0, -1.0], [1.0, 1.0]])
     basis = scr.HSGPBasis(S, 0.4, kernel=kernel)
     np.testing.assert_allclose(basis.c_d, c)
