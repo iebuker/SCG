@@ -233,7 +233,7 @@ def acf_lengthscale(
     kernel="matern32",
     *,
     target_tiles=60,
-    tile_points=4,
+    tile_points=2,
     tile_warn=15,
     top_frac=0.05,
     rho_floor=0.0,
@@ -247,6 +247,8 @@ def acf_lengthscale(
     tile_points p spots, averaged over the top_frac most correlated entries and kept
     up to the first lag at or below rho_floor. The kernel enters squared because
     Sigma(s) is quadratic in the GP fields; lam < 1 absorbs the estimation noise.
+    The covariances are not inverted, so tiles of 2p spots are enough; larger tiles
+    leave too few lags at small n.
 
     Y: (n, p), S: (n, d) with d >= 2. return_details=True also returns the fit."""
     _check(kernel)
