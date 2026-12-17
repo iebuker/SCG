@@ -152,12 +152,13 @@ def correlation_at(h, ell, kernel="matern32"):
 def tiled_covariances(Y, S, per_axis):
     """Ledoit-Wolf covariances about zero on a per_axis^d grid of tiles, each axis
     cut at its quantiles: tile centres (per_axis,) * d + (d,) and matrices
-    (per_axis,) * d + (p, p). Tiles with fewer than p spots (outside an irregular
-    section) are NaN."""
+    (per_axis,) * d + (p, p). Tiles with fewer than p / 2 spots (at the border of an
+    irregular section) are NaN."""
     Y = np.asarray(Y, dtype=float)
     S = np.asarray(S, dtype=float)
     n, d = S.shape
     p = Y.shape[1]
+    least = p / 2
     shape = (per_axis,) * d
     index = np.empty((n, d), dtype=int)
     for a in range(d):
@@ -167,13 +168,15 @@ def tiled_covariances(Y, S, per_axis):
         )
     tile = np.ravel_multi_index(index.T, shape)
     counts = np.bincount(tile, minlength=per_axis**d)
-    if (counts >= p).mean() < 0.5:
-        raise ValueError(f"fewer than half of the {per_axis}^{d} tiles have {p} points")
+    if (counts >= least).mean() < 0.5:
+        raise ValueError(
+            f"fewer than half of the {per_axis}^{d} tiles have {least:g} spots"
+        )
     order = np.argsort(tile, kind="stable")
     centres = np.full((per_axis**d, d), np.nan)
     cov = np.full((per_axis**d, p, p), np.nan)
     for t, idx in enumerate(np.split(order, np.cumsum(counts)[:-1])):
-        if len(idx) < p:
+        if len(idx) < least:
             continue
         centres[t] = S[idx].mean(axis=0)
         cov[t] = LedoitWolf(assume_centered=True).fit(Y[idx]).covariance_
@@ -233,7 +236,7 @@ def acf_lengthscale(
     kernel="matern32",
     *,
     target_tiles=60,
-    tile_points=2,
+    tile_points=1,
     tile_warn=15,
     top_frac=0.05,
     rho_floor=0.0,
@@ -247,7 +250,7 @@ def acf_lengthscale(
     tile_points p spots, averaged over the top_frac most correlated entries and kept
     up to the first lag at or below rho_floor. The kernel enters squared because
     Sigma(s) is quadratic in the GP fields; lam < 1 absorbs the estimation noise.
-    The covariances are not inverted, so tiles of 2p spots are enough; larger tiles
+    The covariances are not inverted, so tiles of p spots are enough; larger tiles
     leave too few lags at small n.
 
     Y: (n, p), S: (n, d) with d >= 2. return_details=True also returns the fit."""
