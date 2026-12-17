@@ -22,11 +22,9 @@ __all__ = [
     "l2",
     "set_seed",
     "to_numpy",
-    "safe_div",
     "sample_theta",
     "sample_xi",
     "sample_sigma2",
-    "canonical_edge",
 ]
 
 
@@ -200,24 +198,6 @@ def to_numpy(x):
         return x
 
 
-def safe_div(num, denom):
-    """Divide ``num`` by ``denom``, returning NaN for a non-positive divisor.
-
-    Parameters
-    ----------
-    num : float
-        Numerator.
-    denom : float
-        Denominator.
-
-    Returns
-    -------
-    float
-        ``num / denom`` if ``denom > 0``, otherwise ``numpy.nan``.
-    """
-    return num / denom if denom > 0 else np.nan
-
-
 # ==========================================================================
 # Posterior Monte-Carlo samplers
 # ==========================================================================
@@ -304,23 +284,3 @@ def sample_sigma2(a_sigma, b_sigma, S):
 # ==========================================================================
 # Posterior diagnostics
 # ==========================================================================
-
-
-def canonical_edge(a, b):
-    """Return an undirected edge as an ordered ``(min, max)`` integer tuple.
-
-    Gives a canonical key for an unordered pair of feature indices,
-    so that edge ``(a, b)`` and edge ``(b, a)`` map to the same dictionary
-    key when tabulating.
-
-    Parameters
-    ----------
-    a, b : int
-        Feature indices.
-
-    Returns
-    -------
-    tuple of int
-        ``(min(a, b), max(a, b))``.
-    """
-    return (int(min(a, b)), int(max(a, b)))

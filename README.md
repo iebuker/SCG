@@ -58,7 +58,7 @@ init = scr.scr_init(Y, L=L, K=K, a_delta=(2.1, 3.1),
 
 # 3. length-scale from the data, HSGP basis, CAVI
 Y_t = torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE)
-sel = scr.select_lengthscale(Y_t, S, init, cavi_kwargs={"max_iter": 100})
+sel = scr.select_lengthscale(Y_t, S, init)
 fit = sel["fit"]
 ```
 

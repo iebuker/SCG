@@ -275,9 +275,8 @@ def select_lengthscale(
        functions per dimension, ``ell_hi`` the larger half-range of ``S``.
     2. ``c_d`` and ``m_d`` follow from ``ell`` by the rules of Riutort-Mayol et
        al. (2023, Section 4.3.1) with the edge margin (:func:`scr.kernels.hsgp_rules`).
-    3. The model is fitted by :func:`scr.model.cavi` with its stopping rule
-       (relative L2 change of the variational parameters); ``cavi_kwargs``
-       sets ``max_iter``, ``min_iter`` and ``tol``.
+    3. The model is fitted by :func:`scr.model.cavi`, for 500 sweeps unless
+       ``cavi_kwargs`` sets ``max_iter``, ``min_iter`` or ``tol``.
     4. Check (the paper's Phase B): refit with ``extra_m`` more basis functions
        per dimension; the basis is adequate if the Fisher-z correlation
        surfaces change by less than ``stable_tol`` on average (at ``n_check``

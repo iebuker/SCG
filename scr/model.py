@@ -15,10 +15,8 @@ from .utils import (
 
 __all__ = [
     "compute_M",
-    "extract_LK_at_i",
     "compute_Gamma_moments",
     "xi_moment_terms",
-    "fitted_from_moments",
     "update_eta",
     "update_Theta",
     "update_phi",
@@ -75,24 +73,6 @@ def compute_M(mu_Theta, Sigma_Theta_list, a_sigma, b_sigma):
     M = M + torch.einsum("g,glm->lm", e_sigma_inv, Sig_Theta)
 
     return M
-
-
-def extract_LK_at_i(C, i):
-    """Return the ``(L, K)`` slice of a per-spot array at spot ``i``.
-
-    Parameters
-    ----------
-    C : torch.Tensor, shape (n, L, K)
-        A per-spot array (e.g. ``mu_Xi`` or ``var_Xi``).
-    i : int
-        Spot index.
-
-    Returns
-    -------
-    torch.Tensor, shape (L, K)
-        The slice ``C[i]``.
-    """
-    return C[i, :, :]  # (L, K)
 
 
 def xi_moment_terms(
@@ -178,44 +158,6 @@ def compute_Gamma_moments(mu_eta, Sigma_eta_list, mu_Xi, var_Xi):
 
     E_GtGamma = 0.5 * (E_GtGamma + E_GtGamma.T)
     return E_Gamma, E_GtGamma
-
-
-def fitted_from_moments(mu_Theta, mu_eta, mu_Xi):
-    """
-    Computes ``fitted[i, g] = sum_{r,k} mu_Theta[g,r] mu_Xi[i,r,k]
-    mu_eta[i,k]`` -- the model mean ``Theta @ Xi_i @ eta_i`` evaluated at the
-    current variational means.
-
-    Parameters
-    ----------
-    mu_Theta : torch.Tensor, shape (p, L)
-        Variational means of the loadings.
-    mu_eta : torch.Tensor, shape (n, K)
-        Variational means of the factor scores.
-    mu_Xi : torch.Tensor, shape (n, L, K)
-        Variational means of the GP coefficients.
-
-    Returns
-    -------
-    torch.Tensor, shape (n, p)
-        The fitted mean matrix.
-    """
-    device = mu_Theta.device
-    dtype = mu_Theta.dtype
-
-    n, K = mu_eta.shape
-    p, L = mu_Theta.shape
-    assert mu_Xi.shape == (n, L, K)
-
-    fitted = torch.zeros(n, p, device=device, dtype=dtype)
-
-    for k in range(K):
-        Xi_k = mu_Xi[:, :, k]  # (n, L)
-        term = Xi_k @ mu_Theta.T  # (n, p)
-        term = term * mu_eta[:, k : k + 1]  # (n, 1) broadcast
-        fitted = fitted + term
-
-    return fitted
 
 
 # ============================================
@@ -744,9 +686,9 @@ def cavi(
     Y,
     Kmat,
     init,
-    max_iter=30,
+    max_iter=500,
     min_iter=10,
-    tol=1e-3,
+    tol=0.0,
     verbose=True,
     basis=None,
     xi_store=None,
@@ -765,9 +707,11 @@ def cavi(
     Convergence is monitored by a relative-change metric
     ``agg = sqrt( (||d_theta||^2 + ||d_xi||^2 + ||d_sigma||^2)
                   / (||theta||^2 + ||xi||^2 + ||E[1/sigma^2]||^2) )``
-    computed on the means of ``Theta``, ``Xi`` and on ``E[1/sigma^2]``. The
-    loop stops once ``it >= min_iter`` and ``agg <= tol`` on three
-    consecutive iterations, or when ``max_iter`` is reached.
+    computed on the means of ``Theta``, ``Xi`` and on ``E[1/sigma^2]``. By
+    default (``tol=0``) it does not stop the loop, which runs ``max_iter``
+    sweeps. With ``tol > 0`` the loop stops once ``it >= min_iter`` and
+    ``agg <= tol`` on three consecutive iterations; ``agg`` can become small
+    long before the fitted correlations settle.
 
     Parameters
     ----------
@@ -790,12 +734,13 @@ def cavi(
         identity). ``init["a_delta"]`` must be the **prior** shape of
         ``delta``; see :func:`update_delta`.
     max_iter : int, optional
-        Maximum number of CAVI sweeps. Defaults to ``30``.
+        Number of CAVI sweeps (the maximum if ``tol > 0``). Defaults to ``500``.
     min_iter : int, optional
         Minimum number of sweeps before the stopping rule may trigger.
         Defaults to ``10``.
     tol : float, optional
-        Relative-change tolerance for the stopping rule. Defaults to ``1e-3``.
+        Relative-change tolerance for the stopping rule. Defaults to ``0.0``
+        (no early stopping).
     verbose : bool, optional
         If ``True`` (default) print per-iteration diagnostics.
     basis : scr.hsgp.HSGPBasis or None, optional

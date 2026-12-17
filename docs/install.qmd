@@ -46,7 +46,6 @@ sel = scr.select_lengthscale(
     torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE),
     S,
     init,
-    cavi_kwargs={"max_iter": 60},
 )
 fit = sel["fit"]
 ```

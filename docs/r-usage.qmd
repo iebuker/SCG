@@ -149,8 +149,7 @@ sel <- scr$select_lengthscale(
   torch$as_tensor(Y_np, device = scr$DEVICE, dtype = scr$DTYPE),
   as.matrix(spot_info[, c("x", "y")]),
   init,
-  kernel = "matern52",
-  cavi_kwargs = list(max_iter = 60L)
+  kernel = "matern52"
 )
 fit <- sel$fit
 
