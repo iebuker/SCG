@@ -83,7 +83,7 @@ sbatch --array=1-20 run_one.sh 40000   # seeds 1 to 20
 | `simulate.py` | `data.h5` | expression, coordinates and the truth |
 | `fit.py` | `fit.h5` | the fit to all spots: basis, starting values, variational parameters, trace, correlation surfaces |
 | `identify.py` | `calls.h5` | the SCG calls and everything about the two half fits |
-| `assess.py` | `posterior.h5`, `pairs.csv`, `genes.csv`, `columns.csv`, `summary.csv` | posterior draws and intervals, comparison with the truth |
+| `assess.py` | `pairs.csv`, `genes.csv`, `columns.csv`, `summary.csv` | comparison with the truth |
 
 Each dataset in the HDF5 files names its axes in the attribute `dims`. R reads them in
 reverse and counts from 1, while the stored indices count from 0:

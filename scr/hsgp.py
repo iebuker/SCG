@@ -136,7 +136,7 @@ def update_xi_hsgp(
 
     alpha and b from scr.model.xi_moment_terms. O(n m^2 + m^3) per slice. mu_Xi and
     var_Xi are changed in place. store[(r, k)] = (E[beta], L), P = L L^T, gives
-    joint draws of the field as Phi (E[beta] + L^{-T} z), z ~ N(0, I)."""
+    the mean and variance of the field at new rows of Phi."""
     _, L = mu_Theta.shape
     K = mu_eta.shape[1]
     Phi = basis.Phi
