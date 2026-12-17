@@ -78,3 +78,24 @@ def test_held_out_expression_does_not_reach_the_fit():
         fits.append([f["params"]["mu_Xi"] for f in seen])
     assert ells[0][0] == ells[1][0] and torch.equal(fits[0][0], fits[1][0])
     assert ells[0][1] != ells[1][1] and not torch.equal(fits[0][1], fits[1][1])
+
+
+def test_record_holds_what_the_test_used():
+    """log_e is the average of the two recorded ratios, and the surfaces at the fitted
+    spots agree with those predicted from the basis."""
+    Y, S, _ = scr.simulate_modules(900, seed=0)
+    Y = torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE)
+    halves = []
+    res = scr.identify_scgs(
+        Y, S, INIT, ell=0.5, cavi_kwargs={"max_iter": 3}, record=halves
+    )
+    log_u = [scr.to_numpy(h["log_u"]) for h in halves]
+    np.testing.assert_allclose(res["log_e"], np.logaddexp(*log_u) - np.log(2))
+    for h in halves:
+        spots = torch.cat([h["test"], h["train"]]).sort().values.cpu()
+        assert torch.equal(spots, torch.arange(len(Y)))
+        Phi = h["basis"].Phi[h["train"]]
+        fitted = scr.correlation_surfaces(h["fit"]["params"])
+        predicted = scr.correlation_surfaces(h["fit"]["params"], Phi, h["xi_store"])
+        for a, b in zip(fitted, predicted):
+            torch.testing.assert_close(a, b)

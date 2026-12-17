@@ -32,7 +32,7 @@ from .utils import (
 )
 from . import elbo, hsgp, kernels
 from .simulate import simulate_modules
-from .heldout import ebh_qvalues, identify_scgs
+from .heldout import correlation_surfaces, ebh_qvalues, identify_scgs
 from .hsgp import HSGPBasis, select_lengthscale
 
 __version__ = "0.2.0"
@@ -60,6 +60,7 @@ __all__ = [
     "simulate_modules",
     "classify_edges",
     "identify_scgs",
+    "correlation_surfaces",
     "ebh_qvalues",
     "to_numpy",
     "sample_theta",
