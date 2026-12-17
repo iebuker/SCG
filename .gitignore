@@ -8,3 +8,7 @@ dist/
 
 # Outputs written by the documentation notebooks
 results/
+
+# Outputs of the simulation study
+pipeline/runs/
+pipeline/*.log
