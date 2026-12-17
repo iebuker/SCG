@@ -149,7 +149,7 @@ sel <- scr$select_lengthscale(
   torch$as_tensor(Y_np, device = scr$DEVICE, dtype = scr$DTYPE),
   as.matrix(spot_info[, c("x", "y")]),
   init,
-  kernel = "matern52"
+  kernel = "matern32"
 )
 fit <- sel$fit
 

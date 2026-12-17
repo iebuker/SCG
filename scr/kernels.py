@@ -54,7 +54,7 @@ def _check(kernel):
     return KERNELS[kernel]
 
 
-def kernel_matrix(S1, S2=None, ell=0.5, kernel="matern52", sigma2=1.0, jitter=0.0):
+def kernel_matrix(S1, S2=None, ell=0.5, kernel="matern32", sigma2=1.0, jitter=0.0):
     """K(S1, S2), with r the distance between spots:
 
     se        sigma2 exp(-r^2 / (2 ell^2))
@@ -77,7 +77,7 @@ def kernel_matrix(S1, S2=None, ell=0.5, kernel="matern52", sigma2=1.0, jitter=0.
     return K
 
 
-def spectral_density_2d(omega, ell, kernel="matern52", sigma2=1.0):
+def spectral_density_2d(omega, ell, kernel="matern32", sigma2=1.0):
     """Spectral density at |omega| in 2D (Riutort-Mayol et al., 2023, eqs. 1-3):
 
     se      sigma2 2 pi ell^2 exp(-ell^2 omega^2 / 2)
@@ -99,7 +99,7 @@ def half_range(S):
     return center, half
 
 
-def hsgp_rules(S_half, ell, kernel="matern52"):
+def hsgp_rules(S_half, ell, kernel="matern32"):
     """The minimum c and m per axis at this lengthscale:
     c_d = max(k_c ell / S_d, 1.5), m_d = ceil(k_m c_d S_d / ell)."""
     p = _check(kernel)
@@ -109,14 +109,14 @@ def hsgp_rules(S_half, ell, kernel="matern52"):
     return c, m
 
 
-def min_valid_lengthscale(S_half, c, m, kernel="matern52"):
+def min_valid_lengthscale(S_half, c, m, kernel="matern32"):
     """The smallest lengthscale m_d functions represent at c_d: k_m c_d S_d / m_d."""
     p = _check(kernel)
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     return p["k_m"] * np.asarray(c, dtype=float) * S_half / np.asarray(m, dtype=float)
 
 
-def lengthscale_diagnostic(ell, S_half, c, m, kernel="matern52", tol=0.01):
+def lengthscale_diagnostic(ell, S_half, c, m, kernel="matern32", tol=0.01):
     """Whether ell / S_d + tol >= k_m c_d / m_d on every axis (Sect. 4.5). It
     checks m given c, not c itself."""
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
@@ -124,7 +124,7 @@ def lengthscale_diagnostic(ell, S_half, c, m, kernel="matern52", tol=0.01):
     return bool(np.all(ell / S_half + tol >= ell_min / S_half))
 
 
-def smallest_lengthscale(S_half, kernel="matern52", max_m=30):
+def smallest_lengthscale(S_half, kernel="matern32", max_m=30):
     """The smallest lengthscale whose m_d is at most max_m on every axis."""
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     lo, hi = 1e-6 * S_half.max(), 10.0 * S_half.max()
@@ -137,7 +137,7 @@ def smallest_lengthscale(S_half, kernel="matern52", max_m=30):
     return hi
 
 
-def correlation_at(h, ell, kernel="matern52"):
+def correlation_at(h, ell, kernel="matern32"):
     """The kernel's correlation at distances h."""
     _check(kernel)
     h = np.asarray(h, dtype=float)
@@ -230,7 +230,7 @@ def grid_lag_distances(centres, max_lag):
 def acf_lengthscale(
     Y,
     S,
-    kernel="matern52",
+    kernel="matern32",
     *,
     target_tiles=60,
     tile_points=4,

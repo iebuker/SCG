@@ -14,8 +14,8 @@ process priors, and `eta_i` (`K`,) are latent factor scores. Inference is
 performed via coordinate-ascent variational inference (CAVI) under a
 mean-field approximation.
 
-The Gaussian-process priors use a Matérn 5/2 kernel (squared exponential and
-Matérn 3/2 are also available) and are approximated with a Hilbert-space basis
+The Gaussian-process priors use a Matérn 3/2 kernel (squared exponential and
+Matérn 5/2 are also available) and are approximated with a Hilbert-space basis
 (HSGP; Solin & Särkkä 2020; Riutort-Mayol et al. 2023), which keeps the cost
 linear in the number of spots. The exact GP is kept as a reference for small
 datasets.
@@ -63,7 +63,7 @@ fit = sel["fit"]
 ```
 
 The exact GP remains available as a reference for small datasets: pass
-`scr.kernels.kernel_matrix(S, ell=sel["ell"], kernel="matern52")` (as a tensor)
+`scr.kernels.kernel_matrix(S, ell=sel["ell"], kernel="matern32")` (as a tensor)
 to `scr.cavi` in place of `basis`.
 
 ## Tests
