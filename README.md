@@ -66,6 +66,16 @@ The exact GP remains available as a reference for small datasets: pass
 `scr.kernels.kernel_matrix(S, ell=sel["ell"], kernel="matern32")` (as a tensor)
 to `scr.cavi` in place of `basis`.
 
+## Simulation study
+
+One simulated dataset of gene modules on a GPU node: the fit, the SCG calls and
+their comparison with the truth, written to `pipeline/runs/`.
+
+```bash
+cd pipeline
+sbatch run_modules.sh 5041 0   # number of spots, seed
+```
+
 ## Tests
 
 ```bash
