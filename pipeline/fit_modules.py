@@ -2,15 +2,18 @@
 
     python fit_modules.py N SEED OUT
 
-Writes OUT/fit.npz (data, truth and variational posterior) and OUT/calls.csv (one
-row per gene pair). The lengthscale is scr.kernels.acf_lengthscale of the data; the
-other settings are the constants below."""
+Writes OUT/fit.npz (data, truth and variational posterior), OUT/halves.csv (ell, c
+and m of the two half fits) and OUT/calls.csv (one row per gene pair).
+
+The lengthscale is estimated from all spots for the full fit and from each training
+half for the test; the other settings are the constants below."""
 
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 
 import scr
@@ -53,6 +56,8 @@ def main(N, seed, out):
         S=S,
         ell=chosen["ell"],
         ell_acf=chosen["ell_acf"],
+        c=basis.c_d,
+        m=basis.m_d,
         rho=(Sigma[:, j, k] / (d[:, j] * d[:, k])).astype(np.float32),
         is_scg=truth["is_scg"],
         edge_type=truth["edge_type"],
@@ -78,7 +83,7 @@ def main(N, seed, out):
     scr.set_seed(seed)
     calls = scr.identify_scgs(
         Y_t,
-        basis,
+        S,
         dict(L=RANK, K=RANK, **PRIORS),
         params=q,
         cavi_kwargs={"max_iter": SWEEPS},
@@ -86,6 +91,9 @@ def main(N, seed, out):
         seed=seed,
     )
     calls.to_csv(out / "calls.csv", index=False)
+    halves = pd.DataFrame(calls.attrs["halves"])
+    halves.to_csv(out / "halves.csv", index=False)
+    print(halves.to_string(), flush=True)
     print(f"two half fits: {time.time() - start:.0f} s", flush=True)
     found = calls["scg"].to_numpy()
     true = truth["is_scg"]

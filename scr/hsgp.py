@@ -208,6 +208,23 @@ def _timed_fit(Y, init, basis, cavi_kwargs):
     return out, time.time() - t0
 
 
+def clipped_lengthscale(Y, S, kernel="matern32", max_m=30, acf_kwargs=None):
+    """scr.kernels.acf_lengthscale of Y (n, p) at S (n, 2), clipped to [lo, hi]: lo
+    the smallest lengthscale max_m functions per axis represent, hi the half-range
+    of S. Returns the clipped and the unclipped value, (lo, hi) and the acf fit."""
+    _, S_half = half_range(S)
+    ell_acf, acf = acf_lengthscale(
+        Y.detach().cpu().numpy() if torch.is_tensor(Y) else np.asarray(Y),
+        S,
+        kernel=kernel,
+        return_details=True,
+        **(acf_kwargs or {}),
+    )
+    lo = smallest_lengthscale(S_half, kernel, max_m)
+    hi = float(S_half.max())
+    return float(min(max(ell_acf, lo), hi)), ell_acf, (lo, hi), acf
+
+
 def select_lengthscale(
     Y,
     S,
@@ -238,17 +255,7 @@ def select_lengthscale(
     Returns a dict: ell, ell_acf (before clipping), clipped, acf, fit, basis and
     phase_b."""
     S = np.asarray(S, dtype=float)
-    _, S_half = half_range(S)
-    ell_v, acf = acf_lengthscale(
-        Y.detach().cpu().numpy() if torch.is_tensor(Y) else np.asarray(Y),
-        S,
-        kernel=kernel,
-        return_details=True,
-        **(acf_kwargs or {}),
-    )
-    lo = smallest_lengthscale(S_half, kernel, max_m)
-    hi = float(S_half.max())
-    ell = float(min(max(ell_v, lo), hi))
+    ell, ell_v, (lo, hi), acf = clipped_lengthscale(Y, S, kernel, max_m, acf_kwargs)
     if verbose:
         note = (
             ""
