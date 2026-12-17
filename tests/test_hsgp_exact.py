@@ -1,5 +1,7 @@
 """The HSGP prior should be close to the exact GP it approximates."""
 
+import warnings
+
 import numpy as np
 import pytest
 import torch
@@ -24,6 +26,19 @@ def test_sizes_are_the_minimum(kernel, c, m):
     basis = scr.HSGPBasis(S, 0.4, kernel=kernel)
     np.testing.assert_allclose(basis.c_d, c)
     assert np.all(basis.m_d == m)
+
+
+def test_given_sizes_are_kept_and_checked():
+    """m and c are used as given; below their minimum they warn."""
+    S = np.array([[-1.0, -1.0], [1.0, 1.0]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        basis = scr.HSGPBasis(S, 0.4, m=20, c=(2.0, 2.2))
+    assert basis.valid and basis.m == 400
+    np.testing.assert_allclose(basis.c_d, (2.0, 2.2))
+    for sizes in (dict(c=1.5), dict(m=12)):
+        with pytest.warns(UserWarning, match="below its minimum"):
+            assert not scr.HSGPBasis(S, 0.4, **sizes).valid
 
 
 @pytest.mark.parametrize("kernel", KERNELS)

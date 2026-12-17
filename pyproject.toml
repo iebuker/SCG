@@ -30,7 +30,6 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
-study = ["h5py>=3"]
 
 [tool.setuptools.packages.find]
 where = ["."]

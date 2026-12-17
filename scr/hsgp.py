@@ -12,6 +12,7 @@ variance of Xi at each spot, so update_xi_hsgp replaces scr.model.update_xi."""
 import copy
 import math
 import time
+import warnings
 
 import numpy as np
 import torch
@@ -21,7 +22,6 @@ from .kernels import (
     hsgp_rules,
     smallest_lengthscale,
     acf_lengthscale,
-    lengthscale_diagnostic,
     min_valid_lengthscale,
     spectral_density_2d,
 )
@@ -35,17 +35,22 @@ __all__ = [
 ]
 
 
+def per_axis(x, dtype, S_half):
+    """A number, or one per axis, as one per axis."""
+    return np.broadcast_to(np.asarray(x, dtype=dtype), S_half.shape).copy()
+
+
 class HSGPBasis:
     """The basis at the spots S (n, 2) for lengthscale ell, in the units of S.
 
     m (functions per axis) and c (box half-width over the half-range of S) take a
-    number or one per axis; None gives the minimum of scr.kernels.hsgp_rules, plus
-    extra_m functions for m. prune_tol drops the functions whose prior variance is
+    number or one per axis; "auto" gives the minimum of scr.kernels.hsgp_rules, plus
+    extra_m functions for m, and a smaller number gives a warning. prune_tol drops the functions whose prior variance is
     below prune_tol times the largest.
 
     Phi (n, m) and prior_var (m,) are the basis and s; m_d and c_d the sizes used;
-    ell_min the smallest lengthscale they represent; valid whether ell passes
-    scr.kernels.lengthscale_diagnostic."""
+    ell_min the smallest lengthscale they represent; valid whether both are at least
+    their minimum."""
 
     def __init__(
         self,
@@ -53,8 +58,8 @@ class HSGPBasis:
         ell,
         *,
         kernel="matern32",
-        m=None,
-        c=None,
+        m="auto",
+        c="auto",
         sigma2=1.0,
         extra_m=0,
         prune_tol=None,
@@ -65,22 +70,25 @@ class HSGPBasis:
         dtype = DTYPE if dtype is None else dtype
         S = np.asarray(S, dtype=float)
         center, S_half = half_range(S)
-        c_rule, m_rule = hsgp_rules(S_half, ell, kernel)
+        c_min, _ = hsgp_rules(S_half, ell, kernel)
         c_d = (
-            c_rule
-            if c is None
-            else np.broadcast_to(np.asarray(c, dtype=float), S_half.shape).copy()
+            c_min if isinstance(c, str) and c == "auto" else per_axis(c, float, S_half)
         )
-        if m is None:
-            m_d = (
-                np.ceil(
-                    min_valid_lengthscale(S_half, c_d, 1, kernel) / ell - 1e-9
-                ).astype(int)
-                if c is not None
-                else m_rule
-            ) + int(extra_m)
-        else:
-            m_d = np.broadcast_to(np.asarray(m, dtype=int), S_half.shape).copy()
+        # k_m c_d S_d / ell functions at the box that is used
+        m_min = min_valid_lengthscale(S_half, c_d, 1, kernel) / ell
+        m_min = np.ceil(m_min - 1e-9).astype(int)
+        m_d = (
+            m_min + int(extra_m)
+            if isinstance(m, str) and m == "auto"
+            else per_axis(m, int, S_half)
+        )
+        valid = bool(np.all(c_d >= c_min - 1e-9) and np.all(m_d >= m_min))
+        if not valid:
+            warnings.warn(
+                f"HSGP basis below its minimum for lengthscale {ell:.3g}: "
+                f"c = {np.round(c_d, 2)} (minimum {np.round(c_min, 2)}), "
+                f"m = {m_d} (minimum {m_min})"
+            )
         Lbox = c_d * S_half
         X = S - center
 
@@ -110,7 +118,7 @@ class HSGPBasis:
             center,
         )
         self.ell_min = min_valid_lengthscale(S_half, c_d, m_d, kernel)
-        self.valid = lengthscale_diagnostic(ell, S_half, c_d, m_d, kernel)
+        self.valid = valid
 
     def kernel_matrix(self):
         """Phi diag(s) Phi^T, the covariance the basis implies."""
@@ -233,7 +241,7 @@ def select_lengthscale(
     kernel="matern32",
     max_m=30,
     cavi_kwargs=None,
-    extra_m=5,
+    extra_m=0,
     sigma2=1.0,
     stable_tol=0.01,
     n_check=500,
@@ -247,10 +255,10 @@ def select_lengthscale(
     simulations increased with ell even when the true fields were short. cavi_kwargs
     goes to scr.cavi.
 
-    With extra_m > 0 the model is refitted with extra_m more functions per axis
+    With extra_m > 0 the model is fitted again with extra_m more functions per axis
     (phase B of Riutort-Mayol et al., 2023, Sect. 4.5), which is adequate if the
     fitted correlations change by less than stable_tol on the Fisher z scale, on
-    average over n_check spots. extra_m=0 skips the refit.
+    average over n_check spots.
 
     Returns a dict: ell, ell_acf (before clipping), clipped, acf, fit, basis and
     phase_b."""
