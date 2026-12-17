@@ -26,7 +26,7 @@ import torch
 from .hsgp import HSGPBasis, clipped_lengthscale
 from .model import cavi, scr_init
 
-__all__ = ["identify_scgs", "ebh_qvalues"]
+__all__ = ["identify_scgs", "ebh_qvalues", "correlation_surfaces"]
 
 
 def ebh_qvalues(log_e):
@@ -66,6 +66,26 @@ def _predict_xi(store, Phi, L, K):
     return mu, var
 
 
+def correlation_surfaces(params, Phi=None, store=None, chunk=1000):
+    """SDs (n, p) and correlations (n, E) of the posterior mean of Sigma(s), on the
+    CPU, pairs in the order of np.triu_indices(p, 1). At the fitted spots, or at the
+    rows of Phi (n, M) given the xi_store of the fit."""
+    p, L = params["mu_Theta"].shape
+    K = params["mu_eta"].shape[1]
+    iu = torch.triu_indices(p, p, 1, device=params["mu_Theta"].device)
+    n = len(params["mu_Xi"]) if Phi is None else len(Phi)
+    parts = []
+    for i in range(0, n, chunk):
+        xi = (
+            (params["mu_Xi"][i : i + chunk], params["var_Xi"][i : i + chunk])
+            if Phi is None
+            else _predict_xi(store, Phi[i : i + chunk], L, K)
+        )
+        parts.append([x.cpu() for x in _mean_sd_corr(params, *xi, iu)])
+    sd, rho = zip(*parts)
+    return torch.cat(sd), torch.cat(rho)
+
+
 def _log_ratio(Y, Phi, params, store, iu, chunk):
     """log U for every pair. Y and Phi are the held-out spots, params and store the
     fit to the others. The maximizing Psi is the second moment S of z, where the
@@ -103,8 +123,10 @@ def identify_scgs(
     seed=0,
     gene_names=None,
     chunk=1000,
+    record=None,
 ):
-    """SCGs of the tensor Y (n, p), one row per pair: log_e, q_value,
+    (
+        """SCGs of the tensor Y (n, p), one row per pair: log_e, q_value,
     p_value = min(1, 1 / E) and scg = (q_value <= alpha).
 
     S: (n, 2). ell=None estimates the lengthscale from each training half
@@ -115,7 +137,10 @@ def identify_scgs(
 
     With params, the fit to all spots, spatial_sd is the SD over spots of the fitted
     correlation: an effect size, not used in the decision. chunk spots are processed
-    at a time."""
+    at a time. A list given as record receives a dict per half: the spots in test and
+    train, the basis at all spots, the fit, its xi_store, the acf fit and log_u (E,)."""
+        ""
+    )
     n, p = Y.shape
     S = np.asarray(S, dtype=float)
     iu = torch.triu_indices(p, p, 1, device=Y.device)
@@ -125,10 +150,10 @@ def identify_scgs(
     with torch.no_grad():
         for test, train in (folds, folds[::-1]):
             S_train = S[train.cpu().numpy()]
-            ell_half = (
-                clipped_lengthscale(Y[train], S_train, kernel)[0]
+            ell_half, ell_acf, _, acf = (
+                clipped_lengthscale(Y[train], S_train, kernel)
                 if ell is None
-                else float(ell)
+                else (float(ell), None, None, None)
             )
             basis = HSGPBasis(
                 S,
@@ -158,6 +183,19 @@ def identify_scgs(
             log_r.append(
                 _log_ratio(Y[test], basis.Phi[test], fit["params"], store, iu, chunk)
             )
+            if record is not None:
+                record.append(
+                    dict(
+                        test=test,
+                        train=train,
+                        basis=basis,
+                        fit=fit,
+                        xi_store=store,
+                        ell_acf=ell_acf,
+                        acf=acf,
+                        log_u=log_r[-1],
+                    )
+                )
         log_e = (torch.logaddexp(*log_r) - np.log(2.0)).cpu().numpy()
 
         names = np.arange(p) if gene_names is None else np.asarray(gene_names)
@@ -175,17 +213,7 @@ def identify_scgs(
             }
         )
         if params is not None:
-            rho = torch.cat(
-                [
-                    _mean_sd_corr(
-                        params,
-                        params["mu_Xi"][i : i + chunk],
-                        params["var_Xi"][i : i + chunk],
-                        iu,
-                    )[1]
-                    for i in range(0, n, chunk)
-                ]
-            )
-            out["spatial_sd"] = rho.std(0).cpu().numpy()
+            _, rho = correlation_surfaces(params, chunk=chunk)
+            out["spatial_sd"] = rho.std(0).numpy()
     out.attrs["halves"] = halves
     return out

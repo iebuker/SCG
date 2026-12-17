@@ -68,12 +68,32 @@ to `scr.cavi` in place of `basis`.
 
 ## Simulation study
 
-One simulated dataset of gene modules on a GPU node: the fit, the SCG calls and
-their comparison with the truth, written to `pipeline/runs/`.
+One job per simulated dataset of gene modules, on a GPU node, from `pipeline/`. The
+settings are in `settings.py`.
 
 ```bash
+pip install h5py
 cd pipeline
-sbatch run_modules.sh 5041 0   # number of spots, seed
+sbatch run_one.sh 5041 0               # number of spots, seed
+sbatch --array=1-20 run_one.sh 40000   # seeds 1 to 20
+```
+
+| step | writes to `runs/n<N>_seed<SEED>/` | contents |
+|---|---|---|
+| `simulate.py` | `data.h5` | expression, coordinates and the truth |
+| `fit.py` | `fit.h5` | the fit to all spots: basis, starting values, variational parameters, trace, correlation surfaces |
+| `identify.py` | `calls.h5` | the SCG calls and everything about the two half fits |
+| `assess.py` | `posterior.h5`, `pairs.csv`, `genes.csv`, `columns.csv`, `summary.csv` | posterior draws and intervals, comparison with the truth |
+
+Each dataset in the HDF5 files names its axes in the attribute `dims`. R reads them in
+reverse and counts from 1, while the stored indices count from 0:
+
+```r
+library(rhdf5)
+h5ls("data.h5")
+rho <- t(h5read("data.h5", "rho"))      # spot x pair
+pairs <- t(h5read("data.h5", "pairs")) + 1
+h5readAttributes("fit.h5", "/")         # settings, commit, time, memory
 ```
 
 ## Tests
