@@ -1,3 +1,5 @@
+"""The preprint's simulation and edge rule (tag v0.1-preprint). New work uses
+scr.simulate_modules and scr.identify_scgs."""
 
 import numpy as np
 
@@ -10,24 +12,8 @@ __all__ = [
 ]
 
 
-# -------------------------------------------------------------------
-# Helper metrics: cov2cor, RV, summaries
-# -------------------------------------------------------------------
-
-
 def cov2cor(Sigma):
-    """Convert a covariance matrix to the corresponding correlation matrix.
-
-    Parameters
-    ----------
-    Sigma : array_like, shape (p, p)
-        A covariance matrix.
-
-    Returns
-    -------
-    numpy.ndarray, shape (p, p)
-        A correlation matrix.
-    """
+    """R_jk = Sigma_jk / sqrt(Sigma_jj Sigma_kk), (p, p)."""
     Sigma = np.asarray(Sigma, dtype=float)
     d = np.sqrt(np.diag(Sigma))
     d[d <= 0] = np.inf
@@ -50,64 +36,19 @@ def simulate_data_cov(
     seed=None,
     save_rng_state=True,
 ):
-    """Simulate a spatial covariance-regression dataset with known SCG pairs.
+    """The preprint's simulation on a ceil(sqrt(N))^2 grid over [-1, 1]^2:
 
-    Draws each expression vector from a location-specific multivariate Gaussian,
-    ``Y_i ~ N(0, Sigma_i)``, with ``Sigma_i = Lambda_i Lambda_i^T +
-    noise_var * I`` and ``Lambda_i = Theta * B(s_i)``. A subset of genes load
-    on spatially varying factor fields ``B(s)`` while the remainder load
-    on a constant factor.
+        Y_i ~ N(0, Lambda_i Lambda_i^T + noise_var I),  Lambda_i = Theta * B(s_i).
 
-    Locations lie on a regular square grid (see :func:`simulate_data`), so the
-    realised count is ``N_eff = ceil(sqrt(N))**2``.
-
-    Parameters
-    ----------
-    N : int
-        Target number of locations; the grid yields ``N_eff >= N``.
-    p : int
-        Number of features (genes).
-    K_spatial : int, optional
-        Number of spatially varying factors. Defaults to ``3``.
-    K_const : int, optional
-        Number of constant (non-spatial) factors. Defaults to ``1``.
-    frac_genes_spatial : float, optional
-        Fraction of genes loading on spatial factors. Defaults to ``0.3``.
-    frac_genes_const : float, optional
-        Fraction of genes loading on the constant factor. Defaults to ``0.7``.
-    noise_var : float, optional
-        Diagonal observation-noise variance added to every ``Sigma_i``.
-        Defaults to ``0.05``.
-    grid_eps : float, optional
-        Small inset keeping grid points inside ``[-1, 1]``. Defaults to
-        ``1e-8``.
-    seed : int or None, optional
-        Seed for the random generator. A random seed is drawn when ``None``.
-    save_rng_state : bool, optional
-        If ``True`` (default) include the generator's bit-generator state in
-        the returned ``info`` for exact reproducibility.
-
-    Returns
-    -------
-    Y : numpy.ndarray, shape (N_eff, p)
-        Simulated observations.
-    S : numpy.ndarray, shape (N_eff, 2)
-        Location coordinates.
-    info : dict
-        Ground truth and metadata: ``seed``; ``rng_state``; ``scg_pairs`` and
-        ``non_scg_pairs`` (arrays of gene-index pairs); ``noise_var``; and
-        ``Sigma_array`` (N_eff, p, p), the true covariance field.
-    """
-    # --------------------------------------------------
-    # Seed handling
-    # --------------------------------------------------
+    B has K_spatial curves drawn from 100 fixed functions and standardized, then
+    K_const constants. A share frac_genes_spatial of the genes loads N(0, 1) on
+    some spatial curves and a share frac_genes_const loads N(0, 0.1^2) on the
+    constants. Returns Y (n, p), S (n, 2) and a record with the seed, noise_var
+    and the true covariances Sigma_array (n, p, p)."""
     if seed is None:
         seed = int(np.random.SeedSequence().entropy)
     rng = np.random.default_rng(seed)
 
-    # --------------------------------------------------
-    # Spatial grid
-    # --------------------------------------------------
     num_grids = int(np.ceil(np.sqrt(N)))
     grid_vals = np.linspace(-1.0 + grid_eps, 1.0 - grid_eps, num_grids)
     xv, yv = np.meshgrid(grid_vals, grid_vals, indexing="xy")
@@ -115,9 +56,6 @@ def simulate_data_cov(
     N_eff = S.shape[0]
     x, y = S[:, 0], S[:, 1]
 
-    # --------------------------------------------------
-    # Basis functions
-    # --------------------------------------------------
     def f1(x, y):
         return x
 
@@ -520,11 +458,7 @@ def simulate_data_cov(
         f99,
         f100,
     ]
-    # n_basis = len(basis_fns)
 
-    # --------------------------------------------------
-    # Spatial factor fields B(s)
-    # --------------------------------------------------
     basis_idx = rng.choice(len(basis_fns), size=K_spatial, replace=False)
 
     B_spatial = np.zeros((N_eff, K_spatial))
@@ -537,11 +471,7 @@ def simulate_data_cov(
     B_const = np.repeat(B_const, N_eff, axis=0)
 
     B_all = np.concatenate([B_spatial, B_const], axis=1)
-    # K = K_spatial + K_const
 
-    # --------------------------------------------------
-    # Gene loadings
-    # --------------------------------------------------
     n_genes_spatial = int(round(frac_genes_spatial * p))
     n_genes_const = min(int(round(frac_genes_const * p)), p - n_genes_spatial)
 
@@ -564,9 +494,6 @@ def simulate_data_cov(
 
     Theta_all = np.concatenate([Theta_spatial, Theta_const], axis=1)
 
-    # --------------------------------------------------
-    # Simulate Y
-    # --------------------------------------------------
     Y = np.empty((N_eff, p))
     Sigma = np.zeros((N_eff, p, p))
     for i in range(N_eff):
@@ -577,9 +504,6 @@ def simulate_data_cov(
         Sigma[i] = Sigma_i
         Y[i] = rng.multivariate_normal(mean=np.zeros(p), cov=Sigma_i)
 
-    # --------------------------------------------------
-    # Info object
-    # --------------------------------------------------
     info = {
         "seed": seed,
         "rng_state": rng.bit_generator.state if save_rng_state else None,
@@ -590,22 +514,10 @@ def simulate_data_cov(
     return Y, S, info
 
 
-# -------------------------------------------------------------------
-# Edge classification (Otsu + Bayesian FDR)
-# -------------------------------------------------------------------
-
-
 def _otsu_threshold(x):
-    """Otsu threshold via histogram inter-class variance.
-
-    Returns the value ``t`` that maximises
-    ``w0(t) * w1(t) * (mu0(t) - mu1(t))**2``, with class weights and means
-    taken from a 256-bin histogram of ``x`` (matching scikit-image's default).
-    When the optimum forms a plateau (i.e. the histogram has
-    an empty gap between two well-separated modes) the threshold is set at
-    the midpoint of the plateau, as opposed to the miniumum used by
-    scikit-image's default.
-    """
+    """The t maximizing w0(t) w1(t) (mu0(t) - mu1(t))^2 over a 256-bin histogram
+    of x (Otsu, 1979); the middle of the plateau when the maximum is tied, as in an
+    empty gap between two modes."""
     x = np.asarray(x, dtype=float).ravel()
     x = x[np.isfinite(x)]
     if x.size < 2:
@@ -634,66 +546,17 @@ def _otsu_threshold(x):
 def classify_edges(
     params, M=500, alpha=0.1, seed=None, gene_names=None, tie_break_by_sd=True
 ):
-    """Classify gene-gene edges as spatially co-varying by Bayesian FDR.
+    """The preprint's edge rule, one row per gene pair. With sd_e the spatial SD of
+    the pair's correlation and t the Otsu threshold of its posterior means,
 
-    Given a fitted variational posterior (the ``params`` dict returned by
-    :func:`scr.cavi`), this routine draws ``M`` independent samples of
-    ``Theta``, ``Xi`` and ``sigma^2``; for each sample and each canonical
-    edge ``(g, g')`` it forms the implied gene-gene correlation across the
-    ``n`` spatial locations and takes its spatial standard deviation; an
-    Otsu threshold ``t_otsu`` on the posterior-mean per-edge spatial SDs
-    separates a "flat" group from a "varying" group; the per-edge posterior
-    error probability is
+        PEP_e = P(sd_e <= t | Y),
 
-        PEP[e] = P( spatial_SD[e] <= t_otsu | data ),
+    and the SCGs are the largest set, by increasing PEP, whose mean PEP is at most
+    alpha. The M draws treat Theta, Xi and sigma^2 as independent entry by entry
+    and are streamed, so only the (M, E) spatial SDs are stored.
 
-    estimated as the fraction of posterior samples whose per-sample spatial
-    SD falls below ``t_otsu``. Edges are then selected by Bayesian FDR
-    control at level ``alpha``: sort by ascending PEP (and, optionally, by
-    descending posterior-mean SD as a tie-break), then keep the largest
-    set whose cumulative-mean PEP stays at or below ``alpha``.
-
-    Every unordered gene pair appears in the returned frame exactly once,
-    with ``gene1 < gene2`` lexicographically when ``gene_names`` are strings
-    (or numerically otherwise), so the same edge is never represented twice.
-
-    Memory
-    ------
-    Posterior samples are drawn one at a time and only the per-edge spatial
-    SDs are retained (i.e. an ``M`` by ``E`` array), avoiding the
-    ``(M, p, K, n)`` Lambda-samples array a naive implementation would
-    materialise.
-
-    Parameters
-    ----------
-    params : dict
-        The ``params`` dict returned by :func:`scr.cavi`. Required keys:
-        ``mu_Theta``, ``Sigma_Theta_list``, ``mu_Xi``, ``var_Xi``,
-        ``a_sigma``, ``b_sigma``. Torch tensors are accepted; conversion to
-        NumPy happens internally.
-    M : int, optional
-        Number of posterior samples drawn. Defaults to ``1000``.
-    alpha : float, optional
-        Bayesian-FDR control level. Defaults to ``0.1``.
-    seed : int or None, optional
-        Seed for NumPy's random generator. Defaults to ``None`` (no reseed).
-    gene_names : sequence or None, optional
-        Length-``p`` labels for the features. Defaults to integer indices
-        ``0, 1, ..., p-1``.
-    tie_break_by_sd : bool, optional
-        If ``True`` (default), break PEP ties by descending posterior-mean
-        spatial SD -- preferring edges with stronger spatial variation.
-
-    Returns
-    -------
-    pandas.DataFrame
-        One row per canonical edge, with columns ``edge`` (``"gene1-gene2"``),
-        ``gene1``, ``gene2``, ``q_value`` (= ``1 - PEP``: the posterior
-        probability that the edge *is* spatially varying), and ``scg``
-        (selected at the requested FDR level). The frame's ``.attrs``
-        dictionary also carries ``otsu_threshold``, ``alpha``, ``M`` and
-        ``n_selected``.
-    """
+    The column q_value is 1 - PEP: larger means stronger evidence. It is not the
+    q-value of scr.identify_scgs."""
     import pandas as pd
 
     mu_Theta = to_numpy(params["mu_Theta"])  # (p, L)

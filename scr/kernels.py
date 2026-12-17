@@ -1,36 +1,20 @@
-"""Stationary kernels with closed-form spectral densities, and the HSGP rules.
+"""Stationary kernels, the sizing of the HSGP basis and the data-based
+lengthscale.
 
-Kernels: squared exponential (``"se"``), Matern 3/2 (``"matern32"``) and
-Matern 5/2 (``"matern52"``), isotropic in 2D with length-scale ``ell`` and
-marginal variance ``sigma2``.
+Sizing follows Riutort-Mayol et al. (2023, Sect. 4.3.1), per axis d, with S_d
+the half-range of the coordinates and the box [-c_d S_d, c_d S_d]:
 
-The rules for the boundary factor ``c`` and the number of basis functions
-``m`` follow Riutort-Mayol, Burkner, Andersen, Solin and Vehtari (2023),
-"Practical Hilbert space approximate Bayesian Gaussian processes for
-probabilistic programming", Statistics and Computing (arXiv:2004.11408),
-Section 4.3.1, applied per input dimension d with ``S_d`` the half-range of
-the (centred) coordinates and the box ``[-L_d, L_d]``, ``L_d = c_d S_d``:
+    m_d >= k_m c_d / (ell / S_d),  c_d >= max(k_c ell / S_d, 1.2)
 
-    kernel       m_d = k_m c_d / (ell / S_d)     c_d >= k_c ell / S_d  and  c_d >= 1.2
-    se           k_m = 1.75                      k_c = 3.2      (eqs 18-19)
-    matern52     k_m = 2.65                      k_c = 4.1      (eqs 20-21)
-    matern32     k_m = 3.42                      k_c = 4.5      (eqs 22-23)
+    se        k_m = 1.75   k_c = 3.2   (eqs. 18-19)
+    matern52  k_m = 2.65   k_c = 4.1   (eqs. 20-21)
+    matern32  k_m = 3.42   k_c = 4.5   (eqs. 22-23)
 
-Read the other way, the same equations give the smallest length-scale that
-basis functions ``m_d`` with boundary factor ``c_d`` can represent,
-``ell_min = k_m c_d S_d / m_d`` (Section 4.5).
-
-Edge margin. The paper's minimum ``c`` is calibrated on the covariance
-function as a whole (eq. 17). In 2D with spots reaching the edge of the
-data, it can leave a sizeable loss of prior variance at the outermost spots
-(up to ~0.6 of the variance for some length-scales), because the Dirichlet
-boundary sits within one length-scale of them. ``hsgp_rules`` therefore also
-requires, by default, a margin of ``edge_margin`` length-scales between the
-data and the boundary, ``c_d >= 1 + edge_margin * ell / S_d``; with the
-default of 2 the loss stays below ~0.04 for all three kernels. ``m_d`` still
-follows the paper's relation ``m_d = k_m c_d / (ell / S_d)`` for the larger
-``c_d``. Set ``edge_margin=None`` for the paper's minimum.
-"""
+Their minimum c is calibrated on the covariance function as a whole. In 2D it
+can lose up to about 0.6 of the prior variance at the outermost spots, where the
+basis is close to its zero boundary, so c_d >= 1 + edge_margin ell / S_d is also
+required; at the default margin of 2 the loss stays below about 0.04.
+edge_margin=None gives the paper's minimum."""
 
 import math
 import warnings
@@ -64,20 +48,18 @@ C_MIN = 1.2
 
 
 def _check(kernel):
+    """The constants of a kernel; reject unknown names."""
     if kernel not in KERNELS:
         raise ValueError(f"kernel must be one of {sorted(KERNELS)}, got {kernel!r}")
     return KERNELS[kernel]
 
 
 def kernel_matrix(S1, S2=None, ell=0.5, kernel="matern52", sigma2=1.0, jitter=0.0):
-    """Exact kernel matrix between two sets of locations (NumPy).
+    """K(S1, S2), with r the distance between spots:
 
-    se:        sigma2 * exp(-r^2 / (2 ell^2))
-    matern32:  sigma2 * (1 + a) exp(-a),              a = sqrt(3) r / ell
-    matern52:  sigma2 * (1 + a + a^2 / 3) exp(-a),    a = sqrt(5) r / ell
-
-    ``jitter`` is added to the diagonal when ``S2`` is ``None``.
-    """
+    se        sigma2 exp(-r^2 / (2 ell^2))
+    matern32  sigma2 (1 + a) exp(-a),            a = sqrt(3) r / ell
+    matern52  sigma2 (1 + a + a^2 / 3) exp(-a),  a = sqrt(5) r / ell"""
     _check(kernel)
     S1 = np.asarray(S1, dtype=float)
     same = S2 is None
@@ -96,14 +78,10 @@ def kernel_matrix(S1, S2=None, ell=0.5, kernel="matern52", sigma2=1.0, jitter=0.
 
 
 def spectral_density_2d(omega, ell, kernel="matern52", sigma2=1.0):
-    """Isotropic 2D spectral density at angular frequency ``|omega|``.
+    """Spectral density at |omega| in 2D (Riutort-Mayol et al., 2023, eqs. 1-3):
 
-    se:     sigma2 * 2 pi ell^2 * exp(-ell^2 omega^2 / 2)
-    Matern: sigma2 * 4 pi nu (2 nu)^nu / ell^(2 nu) * (2 nu / ell^2 + omega^2)^-(nu + 1)
-
-    These are the D = 2 cases of eqs (1)-(3) of Riutort-Mayol et al., normalised
-    so that k(0) = sigma2.
-    """
+    se      sigma2 2 pi ell^2 exp(-ell^2 omega^2 / 2)
+    Matern  sigma2 4 pi nu (2 nu)^nu ell^{-2 nu} (2 nu / ell^2 + omega^2)^{-(nu + 1)}"""
     nu = _check(kernel)["nu"]
     omega = np.asarray(omega, dtype=float)
     if kernel == "se":
@@ -113,7 +91,7 @@ def spectral_density_2d(omega, ell, kernel="matern52", sigma2=1.0):
 
 
 def half_range(S):
-    """Centre and per-dimension half-range ``S_d`` of the coordinates."""
+    """The centre of the coordinates and their half-range S_d, per axis."""
     S = np.asarray(S, dtype=float)
     center = 0.5 * (S.max(0) + S.min(0))
     half = 0.5 * (S.max(0) - S.min(0))
@@ -122,13 +100,9 @@ def half_range(S):
 
 
 def hsgp_rules(S_half, ell, kernel="matern52", edge_margin=2.0):
-    """Boundary factors and numbers of basis functions per dimension.
-
-    Returns ``(c, m)``, arrays over dimensions with
-    ``c_d = max(k_c ell / S_d, 1.2, 1 + edge_margin ell / S_d)`` (the last term
-    omitted when ``edge_margin`` is ``None``) and
-    ``m_d = ceil(k_m c_d S_d / ell)``.
-    """
+    """The minimum c and m per axis at this lengthscale:
+    c_d = max(k_c ell / S_d, 1.2, 1 + edge_margin ell / S_d),
+    m_d = ceil(k_m c_d S_d / ell)."""
     p = _check(kernel)
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     c = np.maximum(p["k_c"] * ell / S_half, C_MIN)
@@ -139,23 +113,22 @@ def hsgp_rules(S_half, ell, kernel="matern52", edge_margin=2.0):
 
 
 def min_valid_lengthscale(S_half, c, m, kernel="matern52"):
-    """Smallest length-scale that ``m_d`` basis functions with factor ``c_d``
-    represent accurately, per dimension: ``k_m c_d S_d / m_d``."""
+    """The smallest lengthscale m_d functions represent at c_d: k_m c_d S_d / m_d."""
     p = _check(kernel)
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     return p["k_m"] * np.asarray(c, dtype=float) * S_half / np.asarray(m, dtype=float)
 
 
 def lengthscale_diagnostic(ell, S_half, c, m, kernel="matern52", tol=0.01):
-    """Section 4.5 diagnostic: ``ell / S_d + tol >= ell_min_d / S_d`` for all d."""
+    """Whether ell / S_d + tol >= k_m c_d / m_d on every axis (Sect. 4.5). It
+    checks m given c, not c itself."""
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     ell_min = min_valid_lengthscale(S_half, c, m, kernel)
     return bool(np.all(ell / S_half + tol >= ell_min / S_half))
 
 
 def smallest_lengthscale(S_half, kernel="matern52", max_m=30, edge_margin=2.0):
-    """Smallest length-scale whose rule-based ``m_d`` is at most ``max_m`` in
-    every dimension (bisection on :func:`hsgp_rules`)."""
+    """The smallest lengthscale whose m_d is at most max_m on every axis."""
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     lo, hi = 1e-6 * S_half.max(), 10.0 * S_half.max()
     for _ in range(100):
@@ -168,7 +141,7 @@ def smallest_lengthscale(S_half, kernel="matern52", max_m=30, edge_margin=2.0):
 
 
 def correlation_at(h, ell, kernel="matern52"):
-    """Kernel correlation at distances ``h`` (unit variance)."""
+    """The kernel's correlation at distances h."""
     _check(kernel)
     h = np.asarray(h, dtype=float)
     if kernel == "se":
@@ -180,17 +153,10 @@ def correlation_at(h, ell, kernel="matern52"):
 
 
 def tiled_covariances(Y, S, per_axis):
-    """Ledoit-Wolf covariance matrices of ``Y`` on a ``per_axis ** d`` grid of
-    tiles, each axis of ``S`` cut at its quantiles.
-
-    Covariances are taken about zero (``assume_centered=True``), as in SCR,
-    whose model has mean zero; nothing is subtracted tile by tile. Tiles with
-    fewer than ``p`` points (for example outside an irregular tissue section)
-    are NaN.
-
-    Returns tile centres, shape ``(per_axis,) * d + (d,)``, and covariances,
-    shape ``(per_axis,) * d + (p, p)``.
-    """
+    """Ledoit-Wolf covariances about zero on a per_axis^d grid of tiles, each axis
+    cut at its quantiles: tile centres (per_axis,) * d + (d,) and matrices
+    (per_axis,) * d + (p, p). Tiles with fewer than p spots (outside an irregular
+    section) are NaN."""
     Y = np.asarray(Y, dtype=float)
     S = np.asarray(S, dtype=float)
     n, d = S.shape
@@ -199,7 +165,9 @@ def tiled_covariances(Y, S, per_axis):
     index = np.empty((n, d), dtype=int)
     for a in range(d):
         edges = np.quantile(S[:, a], np.linspace(0.0, 1.0, per_axis + 1))
-        index[:, a] = np.clip(np.searchsorted(edges, S[:, a], side="right") - 1, 0, per_axis - 1)
+        index[:, a] = np.clip(
+            np.searchsorted(edges, S[:, a], side="right") - 1, 0, per_axis - 1
+        )
     tile = np.ravel_multi_index(index.T, shape)
     counts = np.bincount(tile, minlength=per_axis**d)
     if (counts >= p).mean() < 0.5:
@@ -216,22 +184,23 @@ def tiled_covariances(Y, S, per_axis):
 
 
 def grid_variograms(series, max_lag):
-    """Correlation by lag of each entry over a grid of tiles.
-
-    ``rho(h) = 1 - gamma(h) / var``, with ``gamma(h)`` the semivariogram over
-    tiles ``h`` apart along an axis (averaged over axes; Cressie 1993,
-    Section 2.4) and ``var`` the variance across tiles, both over pairs of
-    non-NaN tiles. ``series`` has shape ``(G,) * d + (E,)``; returns
-    ``(max_lag, E)``.
-    """
+    """rho(h) = 1 - gamma(h) / var for each entry, gamma(h) the variogram over tiles
+    h apart along an axis (Cressie, 1993, Sect. 2.4), over pairs of non-NaN tiles.
+    series: (G,) * d + (E,); returns (max_lag, E)."""
     d = series.ndim - 1
     tiles = tuple(range(d))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        var = sum(
-            np.nanmean((series - np.nanmean(series, axis=a, keepdims=True)) ** 2, axis=tiles)
-            for a in range(d)
-        ) / d
+        var = (
+            sum(
+                np.nanmean(
+                    (series - np.nanmean(series, axis=a, keepdims=True)) ** 2,
+                    axis=tiles,
+                )
+                for a in range(d)
+            )
+            / d
+        )
         rho = np.empty((max_lag, series.shape[-1]))
         for h in range(1, max_lag + 1):
             gamma = 0.0
@@ -246,7 +215,7 @@ def grid_variograms(series, max_lag):
 
 
 def grid_lag_distances(centres, max_lag):
-    """Mean distance between tile centres ``h`` apart along an axis."""
+    """Mean distance between tile centres h apart along an axis."""
     d = centres.ndim - 1
     out = np.empty(max_lag)
     for h in range(1, max_lag + 1):
@@ -274,41 +243,15 @@ def acf_lengthscale(
     n_grid=400,
     return_details=False,
 ):
-    """Data-based length-scale for the GP prior on ``Xi`` (after Fox and
-    Dunson 2015, Appendix C), in covariance space.
+    """The lengthscale ell minimizing sum_h (lam k(d_h; ell)^2 - rho(h))^2, lam
+    profiled out (after Fox and Dunson, 2015, Appendix C).
 
-    1. Cut the slide into a grid of ``per_axis ** d`` tiles at the quantiles
-       of each coordinate, ``per_axis = min(target_tiles, (n / (tile_points p))
-       ** (1 / d))``, so that tiles hold about ``tile_points * p`` spots, and
-       estimate a Ledoit-Wolf covariance matrix in each.
-    2. For each off-diagonal entry, the correlation by lag across tiles,
-       ``rho(h) = 1 - gamma(h) / var`` (:func:`grid_variograms`).
-    3. Average ``rho`` over the ``top_frac`` share of entries (at least 10)
-       that are most correlated over the first three lags, and keep the lags up
-       to the first at which that average falls to ``rho_floor`` (at least 3).
-    4. Choose ``ell`` minimising ``sum_h (lam k_ell(d_h)^2 - rho(h))^2`` over a
-       log grid from a quarter of the first lag distance to twice the span of
-       ``S``, with ``lam`` in ``[1e-3, 1]`` profiled out. The kernel enters
-       squared because each entry of ``Sigma(s) = Theta Xi(s) Xi(s)^T
-       Theta^T`` is quadratic in the GP fields (for Gaussian fields its
-       correlation at lag ``h`` is ``k_ell(h)^2``); ``lam < 1`` absorbs the
-       estimation noise in the tile covariances.
+    rho(h) is the correlation by lag of local covariances on tiles of about
+    tile_points p spots, averaged over the top_frac most correlated entries and kept
+    up to the first lag at or below rho_floor. The kernel enters squared because
+    Sigma(s) is quadratic in the GP fields; lam < 1 absorbs the estimation noise.
 
-    Parameters
-    ----------
-    Y : array_like, shape (n, p)
-        The data passed to :func:`scr.model.cavi`.
-    S : array_like, shape (n, d), d >= 2
-        Coordinates.
-    kernel : str
-        ``"se"``, ``"matern32"`` or ``"matern52"``.
-
-    Returns
-    -------
-    float, or (float, dict) with ``return_details=True`` (lag distances,
-    ``rho`` averaged over the selected entries, fitted curve, ``lam``,
-    tiles per axis, lags used).
-    """
+    Y: (n, p), S: (n, d) with d >= 2. return_details=True also returns the fit."""
     _check(kernel)
     Y = np.asarray(Y, dtype=float)
     S = np.asarray(S, dtype=float)
@@ -350,6 +293,13 @@ def acf_lengthscale(
         warnings.warn(f"acf length-scale {ell:.3g} is at the edge of its grid")
     if not return_details:
         return ell
-    return ell, dict(lags=d_use, rho=rho_use, fitted=lam[best] * correlation_at(d_use, ell, kernel) ** 2,
-                     lam=float(lam[best]), tiles_per_axis=per_axis, n_lags=int(cut),
-                     rho_all_lags=rho_bar, lags_all=d_h)
+    return ell, dict(
+        lags=d_use,
+        rho=rho_use,
+        fitted=lam[best] * correlation_at(d_use, ell, kernel) ** 2,
+        lam=float(lam[best]),
+        tiles_per_axis=per_axis,
+        n_lags=int(cut),
+        rho_all_lags=rho_bar,
+        lags_all=d_h,
+    )

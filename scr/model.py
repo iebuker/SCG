@@ -1,3 +1,15 @@
+"""Mean-field CAVI for spatial covariance regression.
+
+    y_i = Theta Xi_i eta_i + eps_i,  eta_i ~ N(0, I_K),  eps_i ~ N(0, diag(sigma^2)),
+
+so y_i ~ N(0, Lambda_i Lambda_i^T + diag(sigma^2)) with Lambda_i = Theta Xi_i.
+Theta (p, L) has the multiplicative gamma prior of Bhattacharya and Dunson
+(2011) and each field Xi[:, r, k] a zero-mean GP prior. Each update sets one
+block of q to its optimum given the others, so the ELBO never decreases.
+
+mu_* and Sigma_* (or var_*) are variational means and covariances; a_*, b_* are
+gamma shapes and rates, and inverse-gamma ones for sigma^2."""
+
 import math
 
 import numpy as np
@@ -28,36 +40,9 @@ __all__ = [
 ]
 
 
-# ============================================
-# Moments and fitted values
-# ============================================
-
-
 def compute_M(mu_Theta, Sigma_Theta_list, a_sigma, b_sigma):
-    """
-    Returns the ``L x L`` matrix
-
-        M = E_q[ Theta^T diag(1/sigma^2) Theta ]
-          = sum_g E_q[1/sigma_g^2] * E_q[theta_g theta_g^T],
-
-    with ``E[1/sigma_g^2] = a_sigma[g] / b_sigma[g]`` and
-    ``E[theta_g theta_g^T] = mu_Theta[g] mu_Theta[g]^T + Sigma_Theta[g]``.
-
-    Parameters
-    ----------
-    mu_Theta : torch.Tensor, shape (p, L)
-        Variational means of the loadings.
-    Sigma_Theta_list : list of torch.Tensor
-        Length ``p``; ``Sigma_Theta_list[g]`` is the ``(L, L)`` posterior
-        covariance of row ``g`` of ``Theta``.
-    a_sigma, b_sigma : torch.Tensor, shape (p,)
-        Shape and rate of the inverse-gamma posteriors of ``sigma^2``.
-
-    Returns
-    -------
-    torch.Tensor, shape (L, L)
-        The symmetric matrix ``M``.
-    """
+    """M = E[Theta^T diag(1 / sigma^2) Theta]
+    = sum_g E[1 / sigma_g^2] (mu_g mu_g^T + Sigma_g), (L, L)."""
     p, L = mu_Theta.shape
     assert a_sigma.shape[0] == p
     assert b_sigma.shape[0] == p
@@ -78,23 +63,16 @@ def compute_M(mu_Theta, Sigma_Theta_list, a_sigma, b_sigma):
 def xi_moment_terms(
     Y, mu_Theta, Sigma_Theta_list, mu_eta, Sigma_eta_list, mu_Xi, a_sigma, b_sigma
 ):
-    """Quantities for the exact CAVI update of the Xi slices.
+    """The terms that couple the slices of Xi in their updates:
 
-    Returns
-    -------
-    M : torch.Tensor, shape (L, L)
-        ``sum_g E[1/sigma_g^2] E[theta_g theta_g^T]`` (see :func:`compute_M`).
-    Me : torch.Tensor, shape (n, K, K)
-        ``E[eta_i eta_i^T] = Sigma_eta_i + mu_eta_i mu_eta_i^T``.
-    Yw : torch.Tensor, shape (n, L)
-        ``sum_g E[1/sigma_g^2] y_ig mu_Theta[g, r]``.
-    C : torch.Tensor, shape (n, L, K)
-        ``C[i] = M @ mu_Xi[i] @ Me[i]``. For slice (r, k) the per-spot
-        precision is ``alpha_i = M[r, r] Me[i, k, k]`` and the linear term is
-        ``b_i = mu_eta[i, k] Yw[i, r] - (C[i, r, k] - M[r, r] Me[i, k, k] mu_Xi[i, r, k])``.
-        After a slice changes by ``delta``, ``C`` is updated by
-        ``C[i] += outer(M[:, r], delta_i Me[i, k, :])``.
-    """
+        M (L, L)       sum_g E[1 / sigma_g^2] E[theta_g theta_g^T]
+        Me (n, K, K)   E[eta_i eta_i^T]
+        Yw (n, L)      sum_g E[1 / sigma_g^2] y_ig mu_g
+        C (n, L, K)    M mu_Xi_i Me_i
+
+    Slice (r, k) has precision alpha_i = M_rr Me_i,kk and linear term
+    b_i = mu_eta_ik Yw_ir - (C_irk - alpha_i mu_Xi_irk). When the slice moves by d,
+    C_i gains the outer product of M[:, r] and d_i Me_i[k, :]."""
     M = compute_M(mu_Theta, Sigma_Theta_list, a_sigma, b_sigma)
     Sig_e = torch.stack(Sigma_eta_list, dim=0)
     Me = Sig_e + mu_eta[:, :, None] * mu_eta[:, None, :]
@@ -105,34 +83,12 @@ def xi_moment_terms(
 
 
 def compute_Gamma_moments(mu_eta, Sigma_eta_list, mu_Xi, var_Xi):
-    """
-    For each spot define ``Gamma_i = Xi_i @ eta_i`` in ``R^L``. Under the
-    mean-field factorization ``Xi`` and ``eta`` are independent, thus
+    """With Gamma_i = Xi_i eta_i, E[Gamma_i] = mu_Xi_i mu_eta_i as (n, L) and
 
-        E[Gamma_i] = mu_Xi_i @ mu_eta_i
-        E[Gamma_i Gamma_i^T] = mu_Xi_i M_eta_i mu_Xi_i^T
-                               + diag_r( sum_k var_Xi[i,r,k] * M_eta_i[k,k] )
+        sum_i E[Gamma_i Gamma_i^T] = sum_i mu_Xi_i Me_i mu_Xi_i^T
+            + diag_r(sum_ik var_Xi_irk Me_i,kk), (L, L),
 
-    with ``M_eta_i = Sigma_eta_i + mu_eta_i mu_eta_i^T``.
-
-    Parameters
-    ----------
-    mu_eta : torch.Tensor, shape (n, K)
-        Variational means of the factor scores.
-    Sigma_eta_list : list of torch.Tensor
-        Length ``n``; ``(K, K)`` posterior covariances of ``eta_i``.
-    mu_Xi : torch.Tensor, shape (n, L, K)
-        Variational means of the GP coefficients.
-    var_Xi : torch.Tensor, shape (n, L, K)
-        Variational marginal variances of the GP coefficients.
-
-    Returns
-    -------
-    E_Gamma : torch.Tensor, shape (n, L)
-        ``E[Gamma_i]`` stacked over spots.
-    E_GtGamma : torch.Tensor, shape (L, L)
-        ``sum_i E[Gamma_i Gamma_i^T]``, explicitly symmetrised.
-    """
+    Me_i = E[eta_i eta_i^T]."""
     device = mu_eta.device
 
     n, K = mu_eta.shape
@@ -160,48 +116,15 @@ def compute_Gamma_moments(mu_eta, Sigma_eta_list, mu_Xi, var_Xi):
     return E_Gamma, E_GtGamma
 
 
-# ============================================
-# Update blocks
-# ============================================
-
-
 def update_eta(
     Y, mu_Theta, Sigma_Theta_list, mu_Xi, var_Xi, a_sigma, b_sigma, prior_prec=None
 ):
-    """
+    """eta_i ~ N(m_i, S_i), all spots at once, with
 
-    Replaces ``q(eta_i) = N(mu_eta[i], Sigma_eta[i])`` by its ELBO-optimal
-    Gaussian for every spot ``i``. With prior ``eta_i ~ N(0, PriorPrec^{-1})``
-    the coordinate update is
+        S_i^{-1} = prior_prec + E[Xi_i^T M Xi_i],
+        m_i = S_i mu_Xi_i^T mu_Theta^T diag(E[1 / sigma^2]) y_i,
 
-        Sigma_eta_i = ( PriorPrec
-                        + E[Xi_i^T (Theta^T diag(1/sigma^2) Theta) Xi_i] )^{-1}
-        mu_eta_i = Sigma_eta_i @ ( mu_Xi_i^T mu_Theta^T diag(E[1/sigma^2])
-                                      Y[i] ).
-
-    Parameters
-    ----------
-    Y : torch.Tensor, shape (n, p)
-        Observations.
-    mu_Theta : torch.Tensor, shape (p, L)
-        Variational means of the loadings.
-    Sigma_Theta_list : list of torch.Tensor
-        Length ``p``; ``(L, L)`` posterior covariances of the rows of ``Theta``.
-    mu_Xi, var_Xi : torch.Tensor, shape (n, L, K)
-        Variational means and marginal variances of the GP coefficients.
-    a_sigma, b_sigma : torch.Tensor, shape (p,)
-        Inverse-gamma posterior parameters of ``sigma^2``.
-    prior_prec : torch.Tensor or None, optional
-        ``(K, K)`` prior precision of ``eta_i``. Defaults to the identity,
-        i.e. the standard ``N(0, I_K)`` prior.
-
-    Returns
-    -------
-    mu_eta : torch.Tensor, shape (n, K)
-        Updated variational means.
-    Sigma_eta_list : list of torch.Tensor
-        Updated ``(K, K)`` posterior covariances, one per spot.
-    """
+    M as in compute_M. Returns the means (n, K) and a list of n covariances."""
     device = Y.device
     dtype = Y.dtype
 
@@ -278,41 +201,12 @@ def update_Theta(
     a_sigma,
     b_sigma,
 ):
-    """
-    Replaces ``q(theta_g) = N(mu_Theta[g], Sigma_Theta[g])`` by its
-    ELBO-optimal Gaussian for every feature ``g``. Row ``g`` has the
-    multiplicative-gamma prior precision ``D_g = diag(phi[g, :] * tau)`` with
-    ``tau_r = prod_{m<=r} delta_m``; the coordinate update is
+    """Row g of Theta: N(m_g, S_g), with
 
-        Sigma_Theta_g = ( E[D_g]
-                          + E[1/sigma_g^2] * sum_i E[Gamma_i Gamma_i^T] )^{-1}
-        mu_Theta_g = Sigma_Theta_g @ ( E[1/sigma_g^2]
-                                          * sum_i Y[i,g] E[Gamma_i] )
+        S_g^{-1} = diag(E[phi_g] E[tau]) + E[1 / sigma_g^2] sum_i E[Gamma_i Gamma_i^T],
+        m_g = S_g E[1 / sigma_g^2] sum_i y_ig E[Gamma_i].
 
-    Parameters
-    ----------
-    Y : torch.Tensor, shape (n, p)
-        Observations.
-    mu_eta : torch.Tensor, shape (n, K)
-        Variational means of the factor scores.
-    Sigma_eta_list : list of torch.Tensor
-        Length ``n``; ``(K, K)`` posterior covariances of ``eta_i``.
-    mu_Xi, var_Xi : torch.Tensor, shape (n, L, K)
-        Variational means and marginal variances of the GP coefficients.
-    a_phi, b_phi : torch.Tensor, shape (p, L)
-        Gamma posterior parameters of the local precisions ``phi``.
-    a_delta, b_delta : torch.Tensor, shape (L,)
-        Gamma posterior parameters of the multiplicative-gamma factors.
-    a_sigma, b_sigma : torch.Tensor, shape (p,)
-        Inverse-gamma posterior parameters of ``sigma^2``.
-
-    Returns
-    -------
-    mu_Theta : torch.Tensor, shape (p, L)
-        Updated variational means.
-    Sigma_Theta_list : list of torch.Tensor
-        Updated ``(L, L)`` posterior covariances, one per feature.
-    """
+    Returns the means (p, L) and a list of p covariances."""
     device = Y.device
     dtype = Y.dtype
 
@@ -358,33 +252,7 @@ def update_Theta(
 
 
 def update_phi(mu_Theta, Sigma_Theta_list, a_delta, b_delta, nu):
-    """
-    Each ``phi[g, r]`` has a ``Gamma(nu/2, nu/2)`` prior and a Gaussian
-    likelihood contribution from ``theta[g, r]``, giving the conjugate update
-
-        q(phi[g,r]) = Gamma( (nu + 1) / 2,
-                             (nu + E[tau_r] * E[theta[g,r]^2]) / 2 )
-
-    with ``E[theta[g,r]^2] = mu_Theta[g,r]^2 + Sigma_Theta[g][r,r]`` and
-    ``E[tau_r] = cumprod(E[delta])[r]``. The shape ``(nu + 1) / 2`` is a
-    constant and is rebuilt from ``nu`` on every call.
-
-    Parameters
-    ----------
-    mu_Theta : torch.Tensor, shape (p, L)
-        Variational means of the loadings.
-    Sigma_Theta_list : list of torch.Tensor
-        Length ``p``; ``(L, L)`` posterior covariances of the rows of ``Theta``.
-    a_delta, b_delta : torch.Tensor, shape (L,)
-        Gamma posterior parameters of the multiplicative-gamma factors.
-    nu : float
-        Degrees-of-freedom hyperparameter of the local-shrinkage prior.
-
-    Returns
-    -------
-    a_phi, b_phi : torch.Tensor, shape (p, L)
-        Updated Gamma posterior parameters of ``phi``.
-    """
+    """phi_gr ~ Ga((nu + 1) / 2, (nu + E[tau_r] E[theta_gr^2]) / 2)."""
     device = mu_Theta.device
     dtype = mu_Theta.dtype
 
@@ -403,38 +271,10 @@ def update_phi(mu_Theta, Sigma_Theta_list, a_delta, b_delta, nu):
 
 
 def update_delta(mu_Theta, Sigma_Theta_list, a_phi, b_phi, a_delta_prior, b_delta):
-    """
-    The cumulative column precisions are ``tau_r = prod_{m<=r} delta_m``.
-
-        H[r] = sum_g E[phi[g,r]] * E[theta[g,r]^2],
-
-    the coordinate-optimal variational posterior of ``delta_h`` is
-    ``Gamma(a*_h, b*_h)`` with
-
-        a*_h = a_delta_prior[h] + p * (L - h + 1) / 2
-        b*_h = 1 + (1/2) * sum_{r>=h} H[r] * prod_{m<=r, m!=h} E[delta_m]
-
-    Parameters
-    ----------
-    mu_Theta : torch.Tensor, shape (p, L)
-        Variational means of the loadings.
-    Sigma_Theta_list : list of torch.Tensor
-        Length ``p``; ``(L, L)`` posterior covariances of the rows of ``Theta``.
-    a_phi, b_phi : torch.Tensor, shape (p, L)
-        Gamma posterior parameters of the local precisions ``phi``.
-    a_delta_prior : torch.Tensor, shape (L,)
-        PRIOR shape parameters of ``delta`` (e.g. ``[a1, a2, ..., a2]``).
-        Constant across iterations; see the notes above.
-    b_delta : torch.Tensor, shape (L,)
-        Current variational rate parameters of ``delta``.
-
-    Returns
-    -------
-    new_a_delta : torch.Tensor, shape (L,)
-        Posterior shape -- constant across iterations.
-    new_b_delta : torch.Tensor, shape (L,)
-        Posterior rate after one sequential sweep.
-    """
+    """delta_h ~ Ga(a_h + p (L - h + 1) / 2, 1 + sum_{r >= h} H_r tau_r^{(h)} / 2),
+    H_r = sum_g E[phi_gr] E[theta_gr^2] and tau_r^{(h)} = prod_{m <= r, m != h}
+    E[delta_m], one h after another. a_delta_prior holds the prior shapes a_h, not
+    the current ones."""
     device = mu_Theta.device
     dtype = mu_Theta.dtype
 
@@ -469,42 +309,11 @@ def update_delta(mu_Theta, Sigma_Theta_list, a_phi, b_phi, a_delta_prior, b_delt
 def update_sigma(
     Y, mu_Theta, Sigma_Theta_list, mu_eta, Sigma_eta_list, mu_Xi, var_Xi, a0, b0
 ):
-    """
-    Each ``sigma_g^2`` has an ``Inverse-Gamma(a0, b0)`` prior; the conjugate
-    coordinate update is
+    """sigma_g^2 ~ InvGa(a0 + n / 2, b0 + RSS_g / 2), with
 
-        q(sigma_g^2) = Inverse-Gamma( a0 + n/2,  b0 + RSS_g / 2 )
-
-    with the expected residual sum of squares
-
-        RSS_g = sum_i E[ (Y[i,g] - theta_g^T Gamma_i)^2 ]
-              = sum_i ( Y[i,g]^2
-                        - 2 Y[i,g] mu_g^T E[Gamma_i]
-                        + tr( E[theta_g theta_g^T] E[Gamma_i Gamma_i^T] ) ),
-
-    Parameters
-    ----------
-    Y : torch.Tensor, shape (n, p)
-        Observations.
-    mu_Theta : torch.Tensor, shape (p, L)
-        Variational means of the loadings.
-    Sigma_Theta_list : list of torch.Tensor
-        Length ``p``; ``(L, L)`` posterior covariances of the rows of ``Theta``.
-    mu_eta : torch.Tensor, shape (n, K)
-        Variational means of the factor scores.
-    Sigma_eta_list : list of torch.Tensor
-        Length ``n``; ``(K, K)`` posterior covariances of ``eta_i``.
-    mu_Xi, var_Xi : torch.Tensor, shape (n, L, K)
-        Variational means and marginal variances of the GP coefficients.
-    a0, b0 : torch.Tensor
-        Inverse-gamma prior shape and rate. Either 1-element tensors
-        (broadcast to all ``p`` features) or length-``p`` tensors.
-
-    Returns
-    -------
-    a_sigma, b_sigma : torch.Tensor, shape (p,)
-        Updated inverse-gamma posterior parameters.
-    """
+    RSS_g = sum_i E[(y_ig - theta_g^T Gamma_i)^2]
+          = sum_i y_ig^2 - 2 sum_i y_ig mu_g^T E[Gamma_i]
+            + tr(E[theta_g theta_g^T] sum_i E[Gamma_i Gamma_i^T])."""
     device = Y.device
     dtype = Y.dtype
 
@@ -569,58 +378,13 @@ def update_xi(
     b_sigma,
     jitter=1e-8,
 ):
-    """
-    Each ``(r, k)`` slice ``Xi[:, r, k]`` (i.e. a length-``n`` spatial field with
-    GP prior ``N(0, Kmat)``) is updated as a block, conditional on the
-    other slices. Writing ``alpha_i`` for the per-spot likelihood precision of
-    the slice, the posterior covariance is
-    ``S = (Kmat^{-1} + diag(alpha))^{-1}``, evaluated via the Woodbury form
+    """Slice Xi[:, r, k] under the exact GP prior N(0, K), one after another:
 
-        S = Kmat - Kmat (Kmat + diag(1/alpha))^{-1} Kmat,
+        S = (K^{-1} + diag(alpha))^{-1} = K - K W^{-1} K,  W = K + diag(1 / alpha),
+        mean S b,  variances diag(K) - colsum((L^{-1} K)^2),  W = L L^T,
 
-    and the posterior mean solves the same system. With the Cholesky factor
-    ``W = Kmat + diag(1/alpha) = L L^T``, the exact marginal variances are
-
-        diag(S) = diag(Kmat) - colsum( (L^{-1} Kmat) ** 2 ),
-
-    and the mean is ``Kmat b - Kmat W^{-1} Kmat b``; both reuse one
-    factorisation per slice.
-
-    The right-hand side uses the second moments E[theta_g theta_g^T] and
-    E[eta_i eta_i^T] in the terms that couple the slice to the other slices
-    (:func:`xi_moment_terms`), so each slice update is the exact CAVI
-    coordinate optimum.
-
-    Parameters
-    ----------
-    Y : torch.Tensor, shape (n, p)
-        Observations.
-    Kmat : torch.Tensor, shape (n, n)
-        Spatial GP prior covariance over the ``n`` locations.
-    mu_Theta : torch.Tensor, shape (p, L)
-        Variational means of the loadings.
-    Sigma_Theta_list : list of torch.Tensor
-        Length ``p``; ``(L, L)`` posterior covariances of the rows of ``Theta``.
-    mu_eta : torch.Tensor, shape (n, K)
-        Variational means of the factor scores.
-    Sigma_eta_list : list of torch.Tensor
-        Length ``n``; ``(K, K)`` posterior covariances of ``eta_i``.
-    mu_Xi, var_Xi : torch.Tensor, shape (n, L, K)
-        Variational means and marginal variances of the GP coefficients;
-        modified in place.
-    a_sigma, b_sigma : torch.Tensor, shape (p,)
-        Inverse-gamma posterior parameters of ``sigma^2``.
-    jitter : float, optional
-        Diagonal jitter added to the working matrix for a stable solve.
-        Defaults to ``1e-8``.
-
-    Returns
-    -------
-    mu_Xi : torch.Tensor, shape (n, L, K)
-        Updated variational means (the same tensor as the input).
-    var_Xi : torch.Tensor, shape (n, L, K)
-        Updated variational marginal variances (the same tensor as the input).
-    """
+    alpha and b from xi_moment_terms. O(n^3) per slice: the reference for
+    scr.hsgp.update_xi_hsgp. mu_Xi and var_Xi are changed in place."""
     n, p = Y.shape
     p2, L = mu_Theta.shape
     assert p2 == p
@@ -631,7 +395,6 @@ def update_xi(
     assert a_sigma.shape[0] == p and b_sigma.shape[0] == p
     assert Kmat.shape == (n, n)
 
-    # Second-moment terms coupling the slices (exact CAVI); see xi_moment_terms.
     Mth, Me, Yw, C = xi_moment_terms(
         Y, mu_Theta, Sigma_Theta_list, mu_eta, Sigma_eta_list, mu_Xi, a_sigma, b_sigma
     )
@@ -642,7 +405,7 @@ def update_xi(
 
     for k in range(K):
         for r in range(L):
-            # per-spot precision alpha_i = M[r, r] E[eta_ik^2]; clamp as before
+            # alpha_i = M_rr E[eta_ik^2]
             denom = torch.clamp(Mth[r, r] * Me[:, k, k], min=1e-12)
             invAlpha = torch.clamp(1.0 / denom, max=1e12)  # (n,)
             W.diagonal().copy_(base_diag + jitter + invAlpha)
@@ -677,11 +440,6 @@ def update_xi(
     return mu_Xi, var_Xi
 
 
-# ============================================
-# CAVI loop
-# ============================================
-
-
 def cavi(
     Y,
     Kmat,
@@ -694,89 +452,21 @@ def cavi(
     xi_store=None,
     track_elbo=False,
 ):
-    """Run coordinate-ascent variational inference for the SCR model.
+    """max_iter sweeps of CAVI, in the order eta, Theta, phi, delta, Xi, sigma^2.
 
-    Starting from ``init``, each iteration performs one full CAVI sweep,
-    updating the blocks in the order
+    Y: (n, p), on the device and dtype of init (scr.scr_init). init["a_delta"] must
+    be the prior shapes of delta. The fields use the HSGP prior of basis
+    (scr.HSGPBasis) or, without one, the exact prior covariance Kmat (n, n).
 
-        eta  ->  Theta  ->  phi  ->  delta  ->  Xi  ->  sigma,
+    trace["L2_rel"] is the relative change of the means of Theta, Xi and
+    1 / sigma^2 in a sweep. It becomes small long before the fitted correlations
+    settle, so by default (tol = 0) it does not stop the loop; with tol > 0 the loop
+    stops after three sweeps in a row at or below tol, from min_iter on.
 
-    each block to its evidence-lower-bound-optimal variational distribution
-    given the others.
-
-    Convergence is monitored by a relative-change metric
-    ``agg = sqrt( (||d_theta||^2 + ||d_xi||^2 + ||d_sigma||^2)
-                  / (||theta||^2 + ||xi||^2 + ||E[1/sigma^2]||^2) )``
-    computed on the means of ``Theta``, ``Xi`` and on ``E[1/sigma^2]``. By
-    default (``tol=0``) it does not stop the loop, which runs ``max_iter``
-    sweeps. With ``tol > 0`` the loop stops once ``it >= min_iter`` and
-    ``agg <= tol`` on three consecutive iterations; ``agg`` can become small
-    long before the fitted correlations settle.
-
-    Parameters
-    ----------
-    Y : torch.Tensor, shape (n, p)
-        Observations. Must live on the same device/dtype as the ``init``
-        tensors.
-    Kmat : torch.Tensor, shape (n, n)
-        Spatial GP prior covariance over the ``n`` locations, from
-        :func:`scr.kernels.kernel_matrix` with the same kernel and
-        length-scale as the HSGP basis when used as the exact reference.
-        Same device/dtype as ``init``. Ignored when ``basis`` is given.
-    init : dict
-        Initial variational state. Required keys:
-        ``mu_Theta`` (p, L), ``Sigma_Theta_list`` (list of (L, L)),
-        ``mu_eta`` (n, K), ``Sigma_eta_list`` (list of (K, K)),
-        ``mu_Xi`` (n, L, K), ``var_Xi`` (n, L, K),
-        ``a_phi`` / ``b_phi`` (p, L), ``a_delta`` / ``b_delta`` (L,),
-        ``a_sigma`` / ``b_sigma`` (p,), ``a0`` / ``b0`` (scalar or (p,)),
-        ``nu`` (float), and optionally ``prior_prec`` ((K, K), default
-        identity). ``init["a_delta"]`` must be the **prior** shape of
-        ``delta``; see :func:`update_delta`.
-    max_iter : int, optional
-        Number of CAVI sweeps (the maximum if ``tol > 0``). Defaults to ``500``.
-    min_iter : int, optional
-        Minimum number of sweeps before the stopping rule may trigger.
-        Defaults to ``10``.
-    tol : float, optional
-        Relative-change tolerance for the stopping rule. Defaults to ``0.0``
-        (no early stopping).
-    verbose : bool, optional
-        If ``True`` (default) print per-iteration diagnostics.
-    basis : scr.hsgp.HSGPBasis or None, optional
-        If given, the Xi fields use the HSGP approximation
-        (:func:`scr.hsgp.update_xi_hsgp`) and ``Kmat`` is ignored (it may be
-        ``None``). Defaults to ``None`` (exact GP with ``Kmat``).
-    xi_store : dict or None, optional
-        With ``basis``, receives the per-slice coefficient means and Cholesky
-        factors from the final sweep, for joint posterior draws of the fields.
-    track_elbo : bool or int, optional
-        With ``basis``, record the ELBO in ``trace["elbo"]`` (and the sweep
-        numbers in ``trace["elbo_iter"]``; see :func:`scr.elbo.elbo_hsgp`).
-        ``True`` records every sweep; an integer ``k`` records every ``k``-th
-        sweep and the last one. Defaults to ``False``.
-
-    Returns
-    -------
-    dict
-        ``{"params": params, "trace": trace}`` where
-
-        * ``params`` holds the fitted variational parameters: ``mu_eta``,
-          ``Sigma_eta_list``, ``mu_Theta``, ``Sigma_Theta_list``,
-          ``a_phi`` / ``b_phi``, ``a_delta`` / ``b_delta``, ``mu_Xi`` /
-          ``var_Xi``, ``a_sigma`` / ``b_sigma``;
-        * ``trace`` holds per-iteration lists: ``iter`` and the block changes
-          ``d_eta``, ``d_theta``, ``d_phi``, ``d_delta``, ``d_xi``,
-          ``d_sigma``, plus ``max_delta``.
-
-    Notes
-    -----
-    The convergence metric tracks only ``Theta``, ``Xi`` and
-    ``sigma``, which are the blocks that determine the fitted covariance field. The
-    remaining block changes are still recorded in ``trace`` for inspection.
-    """
+    With a basis, xi_store receives E[beta_rk] and the Cholesky factor of its
+    precision at the last sweep, and track_elbo records the ELBO every sweep (True)
+    or every track_elbo-th one. Returns {"params": ..., "trace": ...}."""
     with torch.no_grad():
-        # unpack init
         mu_Theta = init["mu_Theta"]
         mu_eta = init["mu_eta"]
         Sigma_Theta_list = init["Sigma_Theta_list"]
@@ -808,7 +498,7 @@ def cavi(
             "max_delta": [],
         }
 
-        # how many consecutive iters we've had agg_metric <= tol
+        # consecutive sweeps at or below tol
         num_good = 0
 
         for it in range(1, max_iter + 1):
@@ -944,13 +634,12 @@ def cavi(
             trace["d_xi"].append(d_xi)
             trace["d_sigma"].append(d_sigma)
             trace["max_delta"].append(max_delta)
-            # stopping rule: need 3 consecutive iters with agg_metric <= tol (and it >= min_iter)
             stop = False
             if it >= min_iter:
                 if agg_metric <= tol:
                     num_good += 1
                 else:
-                    num_good = 0  # reset if condition is broken
+                    num_good = 0
                 stop = num_good >= 3
 
             if track_elbo and basis is not None:
@@ -959,14 +648,27 @@ def cavi(
                     from .elbo import elbo_hsgp
 
                     st = dict(
-                        mu_Theta=mu_Theta, Sigma_Theta_list=Sigma_Theta_list,
-                        mu_eta=mu_eta, Sigma_eta_list=Sigma_eta_list, mu_Xi=mu_Xi,
-                        var_Xi=var_Xi, a_phi=a_phi, b_phi=b_phi, a_delta=a_delta,
-                        b_delta=b_delta, a_delta_prior=a_delta_prior, a_sigma=a_sigma,
-                        b_sigma=b_sigma, a0=a0, b0=b0, nu=nu,
+                        mu_Theta=mu_Theta,
+                        Sigma_Theta_list=Sigma_Theta_list,
+                        mu_eta=mu_eta,
+                        Sigma_eta_list=Sigma_eta_list,
+                        mu_Xi=mu_Xi,
+                        var_Xi=var_Xi,
+                        a_phi=a_phi,
+                        b_phi=b_phi,
+                        a_delta=a_delta,
+                        b_delta=b_delta,
+                        a_delta_prior=a_delta_prior,
+                        a_sigma=a_sigma,
+                        b_sigma=b_sigma,
+                        a0=a0,
+                        b0=b0,
+                        nu=nu,
                     )
                     store_now = xi_store if xi_store is not None else _store
-                    trace.setdefault("elbo", []).append(elbo_hsgp(Y, st, basis, store_now))
+                    trace.setdefault("elbo", []).append(
+                        elbo_hsgp(Y, st, basis, store_now)
+                    )
                     trace.setdefault("elbo_iter", []).append(it)
 
             if stop:
@@ -996,11 +698,6 @@ def cavi(
         return {"params": params, "trace": trace}
 
 
-# ============================================
-# scr_init
-# ============================================
-
-
 def scr_init(
     Y,
     L,
@@ -1016,69 +713,17 @@ def scr_init(
     device=None,
     dtype=None,
 ):
-    """
-    The initialization proceeds in three stages:
+    """The initial state for scr.cavi from a sparse PCA of Y (n, p), K <= L.
 
-    1. **Sparse PCA** of ``Y`` gives an initial loading
-       matrix ``Theta`` (``p x L``) and scores; the scores are standardised
-       column-wise, and the scaling is compensated for in ``Theta``. The first ``K``
-       columns become the initial factor scores ``mu_eta``.
-    2. **Per-spot least squares** reconstructs each ``Xi_i`` as the rank-one
-       array ``z_i eta_i^T / ||eta_i||^2`` where ``z_i`` regresses ``Y[i]`` on
-       ``Theta``; residual-based standard errors seed ``var_Xi``. The noise
-       variances are initialised from the median, across spots, of the
-       diagonal mismatch between the empirical covariance of ``Y`` and the
-       low-rank reconstruction.
-    3. One call each to :func:`update_Theta` and :func:`update_eta` to make
-       the means and covariances mutually consistent.
+    Scores scaled to unit SD, with the scale moved to the loadings, give mu_Theta
+    (p, L) and, from their first K columns, mu_eta (n, K). With z_i the least-squares
+    scores of y_i on mu_Theta, Xi_i starts at z_i eta_i^T / ||eta_i||^2 with variances
+    from the residuals, and sigma^2 at the median over spots of diag(cov(Y) -
+    Lambda_i Lambda_i^T). One update each of Theta and eta makes them consistent.
 
-    Parameters
-    ----------
-    Y : array_like, shape (n, p)
-        Observations (a NumPy array, or anything ``numpy.asarray`` accepts).
-    L : int
-        Latent loading dimension.
-    K : int
-        Latent factor dimension. Must satisfy ``K <= L``.
-    a_delta : array_like
-        Prior shape of the multiplicative-gamma factors. Either length 2 --
-        ``(a1, a2)``, expanded to ``[a1, a2, ..., a2]`` -- or length ``L``.
-    b_delta : array_like
-        Prior rate of the multiplicative-gamma factors. Either a scalar
-        (broadcast to length ``L``) or length ``L``.
-    a0, b0 : float
-        Inverse-gamma prior shape and rate for the noise variances.
-    nu : float
-        Degrees-of-freedom hyperparameter of the local-shrinkage prior on
-        ``phi``.
-    spca_center : bool, optional
-        If ``True`` (default) centre ``Y`` column-wise before sparse PCA.
-    spca_alpha : float, optional
-        L1 sparsity penalty for :class:`sklearn.decomposition.SparsePCA`.
-        Defaults to ``1.0``.
-    spca_ridge_alpha : float, optional
-        Ridge penalty in the SparsePCA transform step. Defaults to ``0.01``.
-    device : torch.device or None, optional
-        Device for the returned tensors. ``None`` selects
-        :data:`scr.utils.DEVICE` (CUDA if available, else CPU).
-    dtype : torch.dtype or None, optional
-        Dtype for the returned tensors. ``None`` selects
-        :data:`scr.utils.DTYPE` (``float64``).
-
-    Returns
-    -------
-    dict
-        An ``init`` dictionary suitable for :func:`cavi`. In addition to the
-        variational-parameter tensors it carries the hyperparameters ``a0``,
-        ``b0``, ``nu`` and the ``(K, K)`` prior precision ``prior_prec``.
-        ``init["a_delta"]`` is the **prior** shape of ``delta``.
-
-    Raises
-    ------
-    ValueError
-        If ``K > L``, or if ``a_delta`` / ``b_delta`` have an unsupported
-        length.
-    """
+    a_delta holds the prior shapes of delta, (a1, a2) or one per column; b_delta is
+    only the starting rate of q(delta), whose prior rate is 1. a0, b0 and nu are the
+    priors of sigma^2 and phi. spca_* go to sklearn's SparsePCA."""
     if device is None:
         device = DEVICE
     if dtype is None:
@@ -1119,7 +764,6 @@ def scr_init(
     spca = SparsePCA(
         n_components=L, alpha=spca_alpha, ridge_alpha=spca_ridge_alpha, n_jobs=-1
     )
-    # spca = PCA(n_components=L, svd_solver='auto')
     scores = spca.fit_transform(Y_center)  # N x L
     Theta = spca.components_.T  # p x L
 
