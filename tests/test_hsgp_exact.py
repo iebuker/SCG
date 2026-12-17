@@ -11,6 +11,19 @@ from scr.model import update_xi
 
 KERNELS = ["se", "matern32", "matern52"]
 LENGTHSCALES = [0.25, 0.5]
+WIDE = 2.25  # a box wide enough that its zero boundary does not matter
+
+
+@pytest.mark.parametrize(
+    "kernel, c, m",
+    [("se", 1.28, 6), ("matern32", 1.8, 16), ("matern52", 1.64, 11)],
+)
+def test_sizes_are_the_minimum(kernel, c, m):
+    """c and m at ell / S = 0.4 from Riutort-Mayol et al. (2023, eqs. 18-23)."""
+    S = np.array([[-1.0, -1.0], [1.0, 1.0]])
+    basis = scr.HSGPBasis(S, 0.4, kernel=kernel)
+    np.testing.assert_allclose(basis.c_d, c)
+    assert np.all(basis.m_d == m)
 
 
 @pytest.mark.parametrize("kernel", KERNELS)
@@ -20,7 +33,7 @@ def test_kernel_matrix_close_to_exact(kernel, ell):
     g = np.linspace(-1.0, 1.0, 30)
     xx, yy = np.meshgrid(g, g)
     S = np.c_[xx.ravel(), yy.ravel()]
-    basis = scr.HSGPBasis(S, ell, kernel=kernel)
+    basis = scr.HSGPBasis(S, ell, kernel=kernel, c=WIDE)
     err = np.abs(
         basis.kernel_matrix().cpu().numpy() - kernel_matrix(S, ell=ell, kernel=kernel)
     )
@@ -31,7 +44,7 @@ def test_kernel_matrix_close_to_exact(kernel, ell):
 def _xi_updates(data, kernel, ell, extra_m=0):
     """One exact and one HSGP update of Xi from the same variational state."""
     Y, S, init = data
-    basis = scr.HSGPBasis(S, ell, kernel=kernel, extra_m=extra_m)
+    basis = scr.HSGPBasis(S, ell, kernel=kernel, c=WIDE, extra_m=extra_m)
     state = scr.cavi(
         Y, None, _clone_init(init), max_iter=10, min_iter=10, verbose=False, basis=basis
     )["params"]

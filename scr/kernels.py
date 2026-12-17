@@ -10,11 +10,9 @@ the half-range of the coordinates and the box [-c_d S_d, c_d S_d]:
     matern52  k_m = 2.65   k_c = 4.1   (eqs. 20-21)
     matern32  k_m = 3.42   k_c = 4.5   (eqs. 22-23)
 
-Their minimum c is calibrated on the covariance function as a whole. In 2D it
-can lose up to about 0.6 of the prior variance at the outermost spots, where the
-basis is close to its zero boundary, so c_d >= 1 + edge_margin ell / S_d is also
-required; at the default margin of 2 the loss stays below about 0.04.
-edge_margin=None gives the paper's minimum."""
+The minimum c is calibrated on the covariance function as a whole. The basis is
+zero on the boundary of the box, so the prior variance is lowest at the outermost
+spots; a larger c raises it."""
 
 import math
 import warnings
@@ -99,15 +97,12 @@ def half_range(S):
     return center, half
 
 
-def hsgp_rules(S_half, ell, kernel="matern52", edge_margin=2.0):
+def hsgp_rules(S_half, ell, kernel="matern52"):
     """The minimum c and m per axis at this lengthscale:
-    c_d = max(k_c ell / S_d, 1.2, 1 + edge_margin ell / S_d),
-    m_d = ceil(k_m c_d S_d / ell)."""
+    c_d = max(k_c ell / S_d, 1.2), m_d = ceil(k_m c_d S_d / ell)."""
     p = _check(kernel)
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     c = np.maximum(p["k_c"] * ell / S_half, C_MIN)
-    if edge_margin is not None:
-        c = np.maximum(c, 1.0 + edge_margin * ell / S_half)
     m = np.ceil(p["k_m"] * c * S_half / ell - 1e-9).astype(int)
     return c, m
 
@@ -127,13 +122,13 @@ def lengthscale_diagnostic(ell, S_half, c, m, kernel="matern52", tol=0.01):
     return bool(np.all(ell / S_half + tol >= ell_min / S_half))
 
 
-def smallest_lengthscale(S_half, kernel="matern52", max_m=30, edge_margin=2.0):
+def smallest_lengthscale(S_half, kernel="matern52", max_m=30):
     """The smallest lengthscale whose m_d is at most max_m on every axis."""
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     lo, hi = 1e-6 * S_half.max(), 10.0 * S_half.max()
     for _ in range(100):
         mid = 0.5 * (lo + hi)
-        if np.all(hsgp_rules(S_half, mid, kernel, edge_margin)[1] <= max_m):
+        if np.all(hsgp_rules(S_half, mid, kernel)[1] <= max_m):
             hi = mid
         else:
             lo = mid
