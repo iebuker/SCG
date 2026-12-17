@@ -1,7 +1,6 @@
 """Spatial covariance regression (SCR) and spatially co-expressed genes (SCGs)."""
 
 from .analysis import (
-    classify_edges,
     cov2cor,
     simulate_data_cov,
 )
@@ -23,9 +22,6 @@ from .utils import (
     frob,
     frob_array,
     l2,
-    sample_sigma2,
-    sample_theta,
-    sample_xi,
     set_seed,
     solve_spd,
     to_numpy,
@@ -58,14 +54,10 @@ __all__ = [
     "cov2cor",
     "simulate_data_cov",
     "simulate_modules",
-    "classify_edges",
     "identify_scgs",
     "correlation_surfaces",
     "ebh_qvalues",
     "to_numpy",
-    "sample_theta",
-    "sample_xi",
-    "sample_sigma2",
     "elbo",
     "hsgp",
     "kernels",

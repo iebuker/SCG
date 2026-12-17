@@ -62,14 +62,6 @@ DIMS = {
     "p_value": "pair",
     "q_value": "pair",
     "scg": "pair",
-    "Theta": "draw, gene, l",
-    "beta": "draw, l, k, basis",
-    "sigma2_draws": "draw, gene",
-    "spatial_sd": "draw, pair",
-    "rho_mean": "spot, pair",
-    "rho_sd": "spot, pair",
-    "rho_lo": "spot, pair",
-    "rho_hi": "spot, pair",
 }
 
 

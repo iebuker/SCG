@@ -153,7 +153,17 @@ sel <- scr$select_lengthscale(
 )
 fit <- sel$fit
 
-results <- scr$classify_edges(fit$params, M = 500L, alpha = 0.1)
+results <- scr$identify_scgs(
+  torch$as_tensor(Y_np, device = scr$DEVICE, dtype = scr$DTYPE),
+  as.matrix(spot_info[, c("x", "y")]),
+  dict(
+    L = L, K = K, a_delta = c(2.1, 3.1), b_delta = 1.0, a0 = 5.0, b0 = 0.5,
+    nu = 5.0, spca_center = TRUE, spca_alpha = 0.01, spca_ridge_alpha = 0.01
+  ),
+  kernel = "matern32",
+  params = fit$params,
+  alpha = 0.1
+)
 ```
 
 ::: {.callout-note}

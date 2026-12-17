@@ -9,8 +9,7 @@ KERNEL = "matern32"
 SWEEPS = 500
 ELBO_EVERY = 10  # sweeps between recorded values of the ELBO
 ALPHA = 0.1  # e-BH level
-DRAWS = 400  # posterior draws
-LEVEL = 0.95  # posterior intervals
+LEVEL = 0.95  # intervals of sigma^2, the quantiles of its inverse gamma q
 
 SETTINGS = dict(
     P=P,
@@ -20,6 +19,5 @@ SETTINGS = dict(
     SWEEPS=SWEEPS,
     ELBO_EVERY=ELBO_EVERY,
     ALPHA=ALPHA,
-    DRAWS=DRAWS,
     LEVEL=LEVEL,
 )

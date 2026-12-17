@@ -1,5 +1,5 @@
-"""Device and dtype defaults, seeding, a jittered SPD solve, conversion to NumPy
-and draws from the mean-field posterior."""
+"""Device and dtype defaults, seeding, a jittered SPD solve and conversion to
+NumPy."""
 
 import random
 
@@ -19,9 +19,6 @@ __all__ = [
     "l2",
     "set_seed",
     "to_numpy",
-    "sample_theta",
-    "sample_xi",
-    "sample_sigma2",
 ]
 
 
@@ -91,26 +88,3 @@ def to_numpy(x):
         return np.array([to_numpy(xx) for xx in x])
     else:
         return x
-
-
-def sample_theta(mu_Theta, var_Theta, S):
-    """S draws of Theta (S, p, L), entries independent N(mu_Theta, var_Theta)."""
-    eps = np.random.randn(S, *mu_Theta.shape)
-    return mu_Theta[None, :, :] + eps * np.sqrt(var_Theta)[None, :, :]
-
-
-def sample_xi(mu_Xi, var_Xi, S):
-    """S draws of Xi (S, n, L, K), entries independent N(mu_Xi, var_Xi). These are
-    marginal at each spot; joint draws of a field need xi_store (scr.hsgp)."""
-    eps = np.random.randn(S, *mu_Xi.shape)
-    return mu_Xi[None, :, :, :] + eps * np.sqrt(var_Xi)[None, :, :, :]
-
-
-def sample_sigma2(a_sigma, b_sigma, S):
-    """S draws of sigma^2 (S, p): 1 / sigma_g^2 ~ Ga(a_sigma_g, rate b_sigma_g)."""
-    prec = np.random.gamma(
-        shape=a_sigma[None, :],
-        scale=1.0 / b_sigma[None, :],
-        size=(S, a_sigma.shape[0]),
-    )
-    return 1.0 / prec
