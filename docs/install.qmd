@@ -58,7 +58,6 @@ results = scr.identify_scgs(
     torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE),
     S,
     init_kwargs,
-    params=fit["params"],
     alpha=0.1,
 )
 print(results[results["scg"]])

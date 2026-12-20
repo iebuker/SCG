@@ -9,7 +9,7 @@ import torch
 import scr
 from scr.hsgp import _clone_init, update_xi_hsgp
 from scr.kernels import kernel_matrix
-from scr.model import update_xi
+from reference import update_xi
 
 KERNELS = ["se", "matern32", "matern52"]
 LENGTHSCALES = [0.25, 0.5]
@@ -59,10 +59,9 @@ def test_kernel_matrix_close_to_exact(kernel, ell):
 def _xi_updates(data, kernel, ell, extra_m=0):
     """One exact and one HSGP update of Xi from the same variational state."""
     Y, S, init = data
-    basis = scr.HSGPBasis(S, ell, kernel=kernel, c=WIDE, extra_m=extra_m)
-    state = scr.cavi(
-        Y, None, _clone_init(init), max_iter=10, min_iter=10, verbose=False, basis=basis
-    )["params"]
+    rule = scr.HSGPBasis(S, ell, kernel=kernel, c=WIDE)
+    basis = scr.HSGPBasis(S, ell, kernel=kernel, c=WIDE, m=rule.m_d + extra_m)
+    state = scr.cavi(Y, _clone_init(init), basis, max_iter=10, tol=0)["params"]
 
     def args():
         return (

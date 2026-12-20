@@ -17,8 +17,7 @@ mean-field approximation.
 The Gaussian-process priors use a Matérn 3/2 kernel (squared exponential and
 Matérn 5/2 are also available) and are approximated with a Hilbert-space basis
 (HSGP; Solin & Särkkä 2020; Riutort-Mayol et al. 2023), which keeps the cost
-linear in the number of spots. The exact GP is kept as a reference for small
-datasets.
+linear in the number of spots. The tests check the basis against the exact GP.
 
 ## Installation
 
@@ -66,14 +65,17 @@ sd, rho = scr.correlation_surfaces(fit["params"])
 
 # 5. SCGs: e-value, p-value, q-value and call for every pair
 priors = dict(L=L, K=K, a_delta=(2.1, 3.1), b_delta=1.0, a0=2.0, b0=1.0, nu=3.0)
-calls = scr.identify_scgs(Y_t, S, priors, params=fit["params"], alpha=0.1)
+calls = scr.identify_scgs(Y_t, S, priors, alpha=0.1)
+
+# 6. effect size: SD over spots of each pair's fitted correlation
+calls["spatial_sd"] = rho.std(0).numpy()
 ```
 
 The lengthscale and the basis are chosen from the data. To set them yourself:
 
 ```python
 basis = scr.HSGPBasis(S, 0.5, m="auto", c=2.0)   # lengthscale 0.5, a wider box
-fit = scr.cavi(Y_t, None, init, basis=basis)
+fit = scr.cavi(Y_t, init, basis)   # stops when the ELBO settles (tol=1e-6), at most 1000 sweeps
 calls = scr.identify_scgs(Y_t, S, priors, ell=0.5, basis_kwargs=dict(c=2.0))
 ```
 
@@ -81,9 +83,10 @@ calls = scr.identify_scgs(Y_t, S, priors, ell=0.5, basis_kwargs=dict(c=2.0))
 the half-range of the coordinates. `"auto"` gives the minimum of Riutort-Mayol et al.
 (2023), with `c` at least 1.5; a smaller value gives a warning.
 
-The exact GP remains available as a reference for small datasets: pass
-`scr.kernels.kernel_matrix(S, ell=sel["ell"], kernel="matern32")` (as a tensor)
-to `scr.cavi` in place of `basis`.
+`scr.cavi` computes the ELBO every 10 sweeps and stops, from `min_iter` (100) on, at the
+first evaluation whose relative change over those 10 sweeps is at most `tol` (1e-6), or
+after `max_iter` (1000) sweeps; `tol=0` runs exactly `max_iter`. `fit["trace"]["converged"]`
+says which happened.
 
 ## Tests
 

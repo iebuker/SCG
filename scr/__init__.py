@@ -10,7 +10,6 @@ from .model import (
     update_phi,
     update_sigma,
     update_Theta,
-    update_xi,
 )
 from .utils import (
     DEVICE,
@@ -26,9 +25,9 @@ from .utils import (
 from . import elbo, hsgp, kernels
 from .simulate import simulate_modules
 from .heldout import correlation_surfaces, ebh_qvalues, identify_scgs
-from .hsgp import HSGPBasis, select_lengthscale
+from .hsgp import HSGPBasis, check_basis, select_lengthscale
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "DEVICE",
@@ -45,7 +44,6 @@ __all__ = [
     "update_phi",
     "update_delta",
     "update_sigma",
-    "update_xi",
     "cavi",
     "scr_init",
     "cov2cor",
@@ -59,5 +57,6 @@ __all__ = [
     "kernels",
     "HSGPBasis",
     "select_lengthscale",
+    "check_basis",
     "__version__",
 ]

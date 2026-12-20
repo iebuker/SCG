@@ -7,7 +7,7 @@ kernel's spectral density at the square roots of their eigenvalues. Sizing of
 the box and of m from Riutort-Mayol et al. (2023); see scr.kernels.
 
 q(beta_rk) is a full m x m Gaussian. The other updates need only the mean and
-variance of Xi at each spot, so update_xi_hsgp replaces scr.model.update_xi."""
+variance of Xi at each spot, which update_xi_hsgp gives slice by slice."""
 
 import copy
 import math
@@ -32,7 +32,12 @@ __all__ = [
     "HSGPBasis",
     "update_xi_hsgp",
     "select_lengthscale",
+    "check_basis",
 ]
+
+MAX_M = 30  # most functions per axis the estimated lengthscale may need
+STABLE_TOL = 0.01  # check_basis: largest mean change on the Fisher z scale
+N_CHECK = 500  # check_basis: spots compared
 
 
 def per_axis(x, dtype, S_half):
@@ -44,9 +49,9 @@ class HSGPBasis:
     """The basis at the spots S (n, 2) for lengthscale ell, in the units of S.
 
     m (functions per axis) and c (box half-width over the half-range of S) take a
-    number or one per axis; "auto" gives the minimum of scr.kernels.hsgp_rules, plus
-    extra_m functions for m, and a smaller number gives a warning. prune_tol drops the functions whose prior variance is
-    below prune_tol times the largest.
+    number or one per axis; "auto" gives the minimum of scr.kernels.hsgp_rules, and a
+    smaller number gives a warning. The fields have unit prior variance: the scale of
+    Sigma(s) is carried by Theta.
 
     Phi (n, m) and prior_var (m,) are the basis and s; m_d and c_d the sizes used;
     ell_min the smallest lengthscale they represent; valid whether both are at least
@@ -60,9 +65,6 @@ class HSGPBasis:
         kernel="matern32",
         m="auto",
         c="auto",
-        sigma2=1.0,
-        extra_m=0,
-        prune_tol=None,
         device=None,
         dtype=None,
     ):
@@ -77,11 +79,7 @@ class HSGPBasis:
         # k_m c_d S_d / ell functions at the box that is used
         m_min = min_valid_lengthscale(S_half, c_d, 1, kernel) / ell
         m_min = np.ceil(m_min - 1e-9).astype(int)
-        m_d = (
-            m_min + int(extra_m)
-            if isinstance(m, str) and m == "auto"
-            else per_axis(m, int, S_half)
-        )
+        m_d = m_min if isinstance(m, str) and m == "auto" else per_axis(m, int, S_half)
         valid = bool(np.all(c_d >= c_min - 1e-9) and np.all(m_d >= m_min))
         if not valid:
             warnings.warn(
@@ -98,10 +96,7 @@ class HSGPBasis:
         J1, J2 = J1.ravel(), J2.ravel()
         w1 = math.pi * J1 / (2.0 * Lbox[0])
         w2 = math.pi * J2 / (2.0 * Lbox[1])
-        prior = spectral_density_2d(np.sqrt(w1**2 + w2**2), ell, kernel, sigma2)
-        if prune_tol is not None:
-            keep = prior >= prune_tol * prior.max()
-            J1, J2, w1, w2, prior = J1[keep], J2[keep], w1[keep], w2[keep], prior[keep]
+        prior = spectral_density_2d(np.sqrt(w1**2 + w2**2), ell, kernel)
 
         phi1 = np.sin(w1[None, :] * (X[:, [0]] + Lbox[0])) / math.sqrt(Lbox[0])
         phi2 = np.sin(w2[None, :] * (X[:, [1]] + Lbox[1])) / math.sqrt(Lbox[1])
@@ -109,7 +104,7 @@ class HSGPBasis:
         self.Phi = torch.as_tensor(phi1 * phi2, device=device, dtype=dtype)
         self.prior_var = torch.as_tensor(prior, device=device, dtype=dtype)
         self.m = self.Phi.shape[1]
-        self.ell, self.kernel, self.sigma2 = ell, kernel, sigma2
+        self.ell, self.kernel = ell, kernel
         self.m_d, self.c_d, self.S_half, self.Lbox, self.center = (
             m_d,
             c_d,
@@ -211,120 +206,74 @@ def _fitted_fisher_z(params, idx):
 def _timed_fit(Y, init, basis, cavi_kwargs):
     """The fit from a copy of init, and its seconds."""
     t0 = time.time()
-    kwargs = {"verbose": False, **(cavi_kwargs or {})}
-    out = cavi(Y, None, _clone_init(init), basis=basis, **kwargs)
+    out = cavi(Y, _clone_init(init), basis, **(cavi_kwargs or {}))
     return out, time.time() - t0
 
 
-def clipped_lengthscale(Y, S, kernel="matern32", max_m=30, acf_kwargs=None):
+def clipped_lengthscale(Y, S, kernel="matern32"):
     """scr.kernels.acf_lengthscale of Y (n, p) at S (n, 2), clipped to [lo, hi]: lo
-    the smallest lengthscale max_m functions per axis represent, hi the half-range
+    the smallest lengthscale MAX_M functions per axis represent, hi the half-range
     of S. Returns the clipped and the unclipped value, (lo, hi) and the acf fit."""
     _, S_half = half_range(S)
     ell_acf, acf = acf_lengthscale(
         Y.detach().cpu().numpy() if torch.is_tensor(Y) else np.asarray(Y),
         S,
         kernel=kernel,
-        return_details=True,
-        **(acf_kwargs or {}),
     )
-    lo = smallest_lengthscale(S_half, kernel, max_m)
+    lo = smallest_lengthscale(S_half, kernel, MAX_M)
     hi = float(S_half.max())
     return float(min(max(ell_acf, lo), hi)), ell_acf, (lo, hi), acf
 
 
-def select_lengthscale(
-    Y,
-    S,
-    init,
-    *,
-    kernel="matern32",
-    max_m=30,
-    cavi_kwargs=None,
-    extra_m=0,
-    sigma2=1.0,
-    stable_tol=0.01,
-    n_check=500,
-    acf_kwargs=None,
-    verbose=True,
-):
+def select_lengthscale(Y, S, init, *, kernel="matern32", cavi_kwargs=None):
     """The lengthscale from the data, the basis by the sizing rules, and the fit.
 
-    ell is scr.kernels.acf_lengthscale, clipped to what max_m functions per axis can
+    ell is scr.kernels.acf_lengthscale, clipped to what MAX_M functions per axis can
     represent and to the half-range of S. It is not chosen by the ELBO, which in
     simulations increased with ell even when the true fields were short. cavi_kwargs
     goes to scr.cavi.
 
-    With extra_m > 0 the model is fitted again with extra_m more functions per axis
-    (phase B of Riutort-Mayol et al., 2023, Sect. 4.5), which is adequate if the
-    fitted correlations change by less than stable_tol on the Fisher z scale, on
-    average over n_check spots.
-
     Returns a dict: ell, ell_acf (before clipping), clipped, acf, fit, basis and
-    phase_b."""
+    seconds."""
     S = np.asarray(S, dtype=float)
-    ell, ell_v, (lo, hi), acf = clipped_lengthscale(Y, S, kernel, max_m, acf_kwargs)
-    if verbose:
-        note = (
-            ""
-            if ell == ell_v
-            else f" (acf estimate {ell_v:.4g} clipped to [{lo:.4g}, {hi:.4g}])"
-        )
-        print(
-            f"length-scale {ell:.4g}{note}; {acf['tiles_per_axis']} tiles per axis, "
-            f"{acf['n_lags']} lags, lam {acf['lam']:.3f}",
-            flush=True,
-        )
-
-    basis = HSGPBasis(S, ell, kernel=kernel, sigma2=sigma2)
+    ell, ell_v, _, acf = clipped_lengthscale(Y, S, kernel)
+    basis = HSGPBasis(S, ell, kernel=kernel)
     out, secs = _timed_fit(Y, init, basis, cavi_kwargs)
-    if verbose:
-        print(
-            f"fit: c={np.round(basis.c_d, 2)}  m={basis.m_d}  ({basis.m} functions)  "
-            f"{len(out['trace']['L2_rel'])} sweeps  [{secs:.0f}s]",
-            flush=True,
-        )
-    result = dict(
+    return dict(
         ell=ell,
         ell_acf=ell_v,
         clipped=bool(ell != ell_v),
         acf=acf,
         fit=out,
         basis=basis,
-        phase_b=None,
+        seconds=round(secs, 1),
     )
 
-    if extra_m > 0:
-        basis_b = HSGPBasis(
-            S,
-            ell,
-            kernel=kernel,
-            sigma2=sigma2,
-            extra_m=extra_m,
+
+def check_basis(Y, S, init, selected, extra_m=5, cavi_kwargs=None):
+    """Phase B of Riutort-Mayol et al. (2023, Sect. 4.5) for a select_lengthscale
+    result: refit with extra_m more functions per axis. The basis is adequate if the
+    fitted correlations change by less than STABLE_TOL on the Fisher z scale, on
+    average over N_CHECK spots. Returns m, mean_abs_change_fisher_z, stable, seconds."""
+    S = np.asarray(S, dtype=float)
+    basis = selected["basis"]
+    more = HSGPBasis(S, selected["ell"], kernel=basis.kernel, m=basis.m_d + extra_m)
+    out, secs = _timed_fit(Y, init, more, cavi_kwargs)
+    n = S.shape[0]
+    idx = torch.as_tensor(
+        np.random.default_rng(0).choice(n, min(n, N_CHECK), replace=False)
+    )
+    dz = (
+        (
+            _fitted_fisher_z(out["params"], idx)
+            - _fitted_fisher_z(selected["fit"]["params"], idx)
         )
-        out_b, secs = _timed_fit(Y, init, basis_b, cavi_kwargs)
-        n = S.shape[0]
-        idx = torch.as_tensor(
-            np.random.default_rng(0).choice(n, min(n, n_check), replace=False)
-        )
-        dz = (
-            (
-                _fitted_fisher_z(out_b["params"], idx)
-                - _fitted_fisher_z(out["params"], idx)
-            )
-            .abs()
-            .mean()
-        )
-        result["phase_b"] = dict(
-            m=basis_b.m_d.tolist(),
-            mean_abs_change_fisher_z=float(dz),
-            stable=bool(dz < stable_tol),
-            seconds=round(secs, 1),
-        )
-        if verbose:
-            print(
-                f"Phase B: m={basis_b.m_d} -> mean |change| in Fisher-z surfaces {float(dz):.4f} "
-                f"({'stable' if dz < stable_tol else 'NOT stable'})",
-                flush=True,
-            )
-    return result
+        .abs()
+        .mean()
+    )
+    return dict(
+        m=more.m_d.tolist(),
+        mean_abs_change_fisher_z=float(dz),
+        stable=bool(dz < STABLE_TOL),
+        seconds=round(secs, 1),
+    )

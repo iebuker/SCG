@@ -63,9 +63,7 @@ init = scr.scr_init(
     a0=5.0,
     b0=0.5,
     nu=5.0,
-    spca_center=True,
     spca_alpha=0.01,
-    spca_ridge_alpha=0.01,
     device=scr.DEVICE,
     dtype=scr.DTYPE,
 )
@@ -77,10 +75,8 @@ The fields $\Xi$ have Matérn 3/2 Gaussian-process priors, approximated with a H
 
 1. estimates the length-scale from the data, by fitting the squared kernel to the correlation by lag of Ledoit–Wolf covariance matrices computed on tiles of the slide (after [Fox & Dunson, 2015](https://jmlr.org/papers/v16/fox15a.html), Appendix C);
 2. sets the boundary factor and the number of basis functions per axis by the rules of Riutort-Mayol et al. (2023), with a boundary factor of at least 1.5;
-3. fits the model by coordinate-ascent variational inference (CAVI), for 500 sweeps by default (`max_iter`);
-4. with `extra_m=5`, refits with five more basis functions per axis and reports whether the fitted correlation surfaces changed.
-
-The exact GP is kept as a reference for small datasets: `scr.kernels.kernel_matrix` builds the prior covariance with the same kernel and length-scale, to be passed to `scr.cavi` in place of the basis.
+3. fits the model by coordinate-ascent variational inference (CAVI), stopping when the relative change of the ELBO over 10 sweeps is at most `tol` (1e-6), after at least `min_iter` (100) and at most `max_iter` (1000) sweeps;
+`scr.check_basis(Y, S, init, sel)` then refits with five more basis functions per axis and reports whether the fitted correlation surfaces changed.
 
 ```{python}
 #| eval: false
@@ -105,14 +101,14 @@ with open("../results/fit.pkl", "rb") as f:
 
 ### Convergence
 
-The trace shows the relative L2 change in the variational parameters at each sweep. Users should increase `max_iter` if it has not flattened by the final sweep.
+The trace holds the ELBO every 10 sweeps; `trace["converged"]` is false if the fit reached `max_iter` before the ELBO settled, in which case `max_iter` should be raised.
 
 ```{python}
 trace = fit["trace"]
-plt.plot(trace["L2_rel"])
-plt.xlabel("Iteration")
-plt.ylabel("Relative L2 change")
-plt.title("CAVI Convergence")
+plt.plot(trace["elbo_iter"], trace["elbo"])
+plt.xlabel("Sweep")
+plt.ylabel("ELBO")
+plt.title("CAVI convergence")
 plt.show()
 ```
 
@@ -120,7 +116,7 @@ plt.show()
 
 `scr.identify_scgs` tests, for each pair of genes, the null hypothesis that their correlation does not vary over the tissue. The spots are split at random into two halves. The model is fitted to each half, with its own length-scale, basis and starting values, and the correlations it predicts at the other half's spots are compared there with the best constant correlation by a likelihood ratio. The two ratios are averaged into an e-value $E$ ([Wasserman, Ramdas & Balakrishnan, 2020](https://doi.org/10.1073/pnas.1922664117)), which gives the p-value $\min(1, 1/E)$, and the false discovery rate is controlled at $\alpha = 0.1$ by the e-BH procedure ([Wang & Ramdas, 2022](https://doi.org/10.1111/rssb.12489)).
 
-The function returns a dataframe with one row per pair: `log_e`, `p_value`, `q_value`, the call `scg`, and `spatial_sd`, the standard deviation over spots of the correlation fitted to all the data, as an effect size.
+The function returns a dataframe with one row per pair: `log_e`, `p_value`, `q_value` and the call `scg`. The standard deviation over spots of the correlation fitted to all the data, `spatial_sd`, serves as an effect size.
 
 ```{python}
 #| eval: false
@@ -136,14 +132,13 @@ results = scr.identify_scgs(
         a0=5.0,
         b0=0.5,
         nu=5.0,
-        spca_center=True,
         spca_alpha=0.01,
-        spca_ridge_alpha=0.01,
     ),
     kernel="matern32",
-    params=fit["params"],
     alpha=0.1,
 )
+_, rho = scr.correlation_surfaces(fit["params"])
+results["spatial_sd"] = rho.std(0).numpy()
 results.to_csv("../results/results.csv")
 ```
 

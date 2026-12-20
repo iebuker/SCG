@@ -53,39 +53,39 @@ def _check(kernel):
     return KERNELS[kernel]
 
 
-def kernel_matrix(S1, S2=None, ell=0.5, kernel="matern32", sigma2=1.0, jitter=0.0):
+def kernel_matrix(S1, S2=None, ell=0.5, kernel="matern32", jitter=0.0):
     """K(S1, S2), with r the distance between spots:
 
-    se        sigma2 exp(-r^2 / (2 ell^2))
-    matern32  sigma2 (1 + a) exp(-a),            a = sqrt(3) r / ell
-    matern52  sigma2 (1 + a + a^2 / 3) exp(-a),  a = sqrt(5) r / ell"""
+    se        exp(-r^2 / (2 ell^2))
+    matern32  (1 + a) exp(-a),            a = sqrt(3) r / ell
+    matern52  (1 + a + a^2 / 3) exp(-a),  a = sqrt(5) r / ell"""
     _check(kernel)
     S1 = np.asarray(S1, dtype=float)
     same = S2 is None
     S2 = S1 if same else np.asarray(S2, dtype=float)
     r2 = ((S1[:, None, :] - S2[None, :, :]) ** 2).sum(-1)
     if kernel == "se":
-        K = sigma2 * np.exp(-0.5 * r2 / ell**2)
+        K = np.exp(-0.5 * r2 / ell**2)
     else:
         nu = KERNELS[kernel]["nu"]
         a = math.sqrt(2.0 * nu) * np.sqrt(r2) / ell
         poly = 1.0 + a if nu == 1.5 else 1.0 + a + a**2 / 3.0
-        K = sigma2 * poly * np.exp(-a)
+        K = poly * np.exp(-a)
     if same and jitter:
         K[np.arange(K.shape[0]), np.arange(K.shape[0])] += jitter
     return K
 
 
-def spectral_density_2d(omega, ell, kernel="matern32", sigma2=1.0):
+def spectral_density_2d(omega, ell, kernel="matern32"):
     """Spectral density at |omega| in 2D (Riutort-Mayol et al., 2023, eqs. 1-3):
 
-    se      sigma2 2 pi ell^2 exp(-ell^2 omega^2 / 2)
-    Matern  sigma2 4 pi nu (2 nu)^nu ell^{-2 nu} (2 nu / ell^2 + omega^2)^{-(nu + 1)}"""
+    se      2 pi ell^2 exp(-ell^2 omega^2 / 2)
+    Matern  4 pi nu (2 nu)^nu ell^{-2 nu} (2 nu / ell^2 + omega^2)^{-(nu + 1)}"""
     nu = _check(kernel)["nu"]
     omega = np.asarray(omega, dtype=float)
     if kernel == "se":
-        return sigma2 * 2.0 * math.pi * ell**2 * np.exp(-0.5 * ell**2 * omega**2)
-    const = sigma2 * 4.0 * math.pi * nu * (2.0 * nu) ** nu / ell ** (2.0 * nu)
+        return 2.0 * math.pi * ell**2 * np.exp(-0.5 * ell**2 * omega**2)
+    const = 4.0 * math.pi * nu * (2.0 * nu) ** nu / ell ** (2.0 * nu)
     return const * (2.0 * nu / ell**2 + omega**2) ** (-(nu + 1.0))
 
 
@@ -221,30 +221,26 @@ def grid_lag_distances(centres, max_lag):
     return out
 
 
-def acf_lengthscale(
-    Y,
-    S,
-    kernel="matern32",
-    *,
-    target_tiles=60,
-    tile_points=1,
-    tile_warn=15,
-    top_frac=0.05,
-    rho_floor=0.0,
-    n_grid=400,
-    return_details=False,
-):
+TARGET_TILES = 60  # acf: most tiles per axis
+TILE_POINTS = 1  # acf: tiles hold about TILE_POINTS * p spots
+TILE_WARN = 15  # acf: warn below this many tiles per axis
+TOP_FRAC = 0.05  # acf: share of the most correlated covariance entries averaged
+RHO_FLOOR = 0.0  # acf: lags kept up to the first at or below this correlation
+N_GRID = 400  # acf: lengthscales tried
+
+
+def acf_lengthscale(Y, S, kernel="matern32"):
     """The lengthscale ell minimizing sum_h (lam k(d_h; ell)^2 - rho(h))^2, lam
     profiled out (after Fox and Dunson, 2015, Appendix C).
 
     rho(h) is the correlation by lag of local covariances on tiles of about
-    tile_points p spots, averaged over the top_frac most correlated entries and kept
-    up to the first lag at or below rho_floor. The kernel enters squared because
+    TILE_POINTS p spots, averaged over the TOP_FRAC most correlated entries and kept
+    up to the first lag at or below RHO_FLOOR. The kernel enters squared because
     Sigma(s) is quadratic in the GP fields; lam < 1 absorbs the estimation noise.
     The covariances are not inverted, so tiles of p spots are enough; larger tiles
     leave too few lags at small n.
 
-    Y: (n, p), S: (n, d) with d >= 2. return_details=True also returns the fit."""
+    Y: (n, p), S: (n, d) with d >= 2. Returns ell and the fit."""
     _check(kernel)
     Y = np.asarray(Y, dtype=float)
     S = np.asarray(S, dtype=float)
@@ -252,10 +248,10 @@ def acf_lengthscale(
     d = S.shape[1]
     if d < 2:
         raise ValueError("acf_lengthscale expects d >= 2 coordinates")
-    per_axis = min(target_tiles, int((n / (tile_points * p)) ** (1.0 / d)))
+    per_axis = min(TARGET_TILES, int((n / (TILE_POINTS * p)) ** (1.0 / d)))
     if per_axis < 3:
         raise ValueError(f"only {per_axis} tiles per axis; set a fixed length-scale")
-    if per_axis < tile_warn:
+    if per_axis < TILE_WARN:
         warnings.warn(f"acf length-scale from only {per_axis} tiles per axis")
     centres, cov = tiled_covariances(Y, S, per_axis)
     iu = np.triu_indices(p, 1)
@@ -264,28 +260,26 @@ def acf_lengthscale(
     rho = grid_variograms(series, max_lag)
     d_h = grid_lag_distances(centres, max_lag)
 
-    n_top = max(10, int(top_frac * rho.shape[1]))
+    n_top = max(10, int(TOP_FRAC * rho.shape[1]))
     rank = np.nan_to_num(rho[: min(3, max_lag)].mean(axis=0), nan=-np.inf)
     top = np.argsort(rank)[-n_top:]
     rho_bar = rho[:, top].mean(axis=1)
-    below = np.nonzero(rho_bar <= rho_floor)[0]
+    below = np.nonzero(rho_bar <= RHO_FLOOR)[0]
     cut = max(3, below[0]) if below.size else max_lag
     d_use, rho_use = d_h[:cut], rho_bar[:cut]
 
     span = float((S.max(axis=0) - S.min(axis=0)).max())
-    grid = np.geomspace(d_h[0] / 4.0, 2.0 * span, n_grid)
-    sse = np.empty(n_grid)
-    lam = np.empty(n_grid)
+    grid = np.geomspace(d_h[0] / 4.0, 2.0 * span, N_GRID)
+    sse = np.empty(N_GRID)
+    lam = np.empty(N_GRID)
     for g, ell in enumerate(grid):
         acf = correlation_at(d_use, ell, kernel) ** 2
         lam[g] = np.clip((acf @ rho_use) / (acf @ acf), 1e-3, 1.0)
         sse[g] = np.sum((lam[g] * acf - rho_use) ** 2)
     best = int(np.argmin(sse))
     ell = float(grid[best])
-    if best in (0, n_grid - 1):
+    if best in (0, N_GRID - 1):
         warnings.warn(f"acf length-scale {ell:.3g} is at the edge of its grid")
-    if not return_details:
-        return ell
     return ell, dict(
         lags=d_use,
         rho=rho_use,

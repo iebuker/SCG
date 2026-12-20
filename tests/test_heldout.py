@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 import scr
+from conftest import simulate
 
 INIT = dict(L=4, K=4, a_delta=(2.1, 3.1), b_delta=1.0, a0=2.0, b0=1.0, nu=3.0)
 
@@ -95,3 +96,71 @@ def test_record_holds_what_the_test_used():
         predicted = scr.correlation_surfaces(h["fit"]["params"], Phi, h["xi_store"])
         for a, b in zip(fitted, predicted):
             torch.testing.assert_close(a, b)
+
+
+def _toy_half(seed=0):
+    """A fit to half of a small dataset (n = 49 spots, p = 5 genes), with its held-out
+    spots, basis and xi_store."""
+    Y, S = simulate(n_side=7, p=5, seed=seed)  # 49 spots, drawn from the SCR model
+    Y = torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE)
+    halves = []
+    scr.set_seed(seed)
+    scr.identify_scgs(
+        Y,
+        S,
+        dict(INIT, L=2, K=2),
+        ell=0.5,
+        basis_kwargs=dict(m=4, c=1.5),
+        cavi_kwargs={"max_iter": 5},
+        record=halves,
+    )
+    return Y, halves[0]
+
+
+def _dense_sigma(params):
+    """E_q[Sigma(s_i)] (n, p, p) of a fit at its own spots, element by element:
+    Theta A_i Theta^T + diag_g tr(A_i Sigma_Theta_g) + diag(b / (a - 1)),
+    A_i = E[Xi_i Xi_i^T] = mu_Xi_i mu_Xi_i^T + diag(sum_k var_Xi_i[:, k])."""
+    q = {k: scr.to_numpy(v) for k, v in params.items() if k != "Sigma_Theta_list"}
+    ST = np.stack([scr.to_numpy(m) for m in params["Sigma_Theta_list"]])
+    out = []
+    for mx, vx in zip(q["mu_Xi"], q["var_Xi"]):
+        A = mx @ mx.T + np.diag(vx.sum(1))
+        C = q["mu_Theta"] @ A @ q["mu_Theta"].T
+        C += np.diag([np.trace(A @ ST[g]) for g in range(len(ST))])
+        out.append(C + np.diag(q["b_sigma"] / (q["a_sigma"] - 1.0)))
+    return np.array(out)
+
+
+def test_dispersion_matches_dense():
+    """c_g is the mean of (y_ig / sd_ig)^2 over the training spots, sd from the dense
+    posterior mean of Sigma(s_i)."""
+    Y, half = _toy_half()
+    train = half["train"].cpu().numpy()
+    sd = np.sqrt(np.einsum("igg->ig", _dense_sigma(half["fit"]["params"])))
+    c = ((scr.to_numpy(Y)[train] / sd) ** 2).mean(0)
+    np.testing.assert_allclose(scr.to_numpy(half["dispersion"]), c, rtol=1e-10)
+
+
+def test_log_ratio_matches_dense():
+    """log U of every pair from bivariate normal densities: the held-out z under the
+    predicted correlations, against the covariance that fits z best."""
+    from scipy.stats import multivariate_normal
+
+    Y, half = _toy_half()
+    test = half["test"].cpu().numpy()
+    Phi = half["basis"].Phi[half["test"]]
+    sd, rho = scr.correlation_surfaces(half["fit"]["params"], Phi, half["xi_store"])
+    sd, rho = sd.numpy(), rho.numpy()
+    Z = scr.to_numpy(Y)[test] / (sd * np.sqrt(scr.to_numpy(half["dispersion"])))
+    j, k = np.triu_indices(Y.shape[1], 1)
+    want = []
+    for e, (a, b) in enumerate(zip(j, k)):
+        z = Z[:, [a, b]]
+        vary = sum(
+            multivariate_normal(cov=[[1, r], [r, 1]]).logpdf(zi)
+            for zi, r in zip(z, rho[:, e])
+        )
+        const = multivariate_normal(cov=z.T @ z / len(z)).logpdf(z).sum()
+        want.append(vary - const)
+    np.testing.assert_allclose(scr.to_numpy(half["log_u"]), want, rtol=1e-8)

@@ -31,7 +31,7 @@ def kl_gamma(a, b, a0, b0):
     )
 
 
-def elbo_hsgp(Y, st, basis, xi_store, return_parts=False):
+def elbo_hsgp(Y, st, basis, xi_store):
     """The ELBO at the variational state st (the state keys of scr.cavi).
     xi_store[(r, k)] holds E[beta_rk] and the Cholesky factor of its posterior
     precision, as written by scr.hsgp.update_xi_hsgp."""
@@ -108,15 +108,4 @@ def elbo_hsgp(Y, st, basis, xi_store, return_parts=False):
     kl_sig = kl_gamma(a_s, b_s, a0, b0).sum()
 
     total = ell - kl_eta - kl_beta + elogp_T + H_T - kl_phi - kl_delta - kl_sig
-    if return_parts:
-        return total.item(), dict(
-            ell=ell.item(),
-            kl_eta=kl_eta.item(),
-            kl_beta=kl_beta.item(),
-            elogp_T=elogp_T.item(),
-            H_T=H_T.item(),
-            kl_phi=kl_phi.item(),
-            kl_delta=kl_delta.item(),
-            kl_sig=kl_sig.item(),
-        )
     return total.item()

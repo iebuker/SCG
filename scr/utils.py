@@ -38,9 +38,8 @@ def l2(x):
     return torch.linalg.norm(x)
 
 
-def set_seed(seed, deterministic=False):
-    """Seed the Python, NumPy and PyTorch generators. deterministic=True also asks
-    PyTorch for deterministic algorithms, which is slower and may raise."""
+def set_seed(seed):
+    """Seed the Python, NumPy and PyTorch generators."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -48,22 +47,18 @@ def set_seed(seed, deterministic=False):
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    if deterministic:
-        torch.use_deterministic_algorithms(True)
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
+
+JITTER = 1e-10  # solve_spd: first jitter on the diagonal after a failed solve
+MAX_TRIES = 3  # solve_spd: attempts
 
 
-def solve_spd(A, B, jitter=1e-8, max_tries=3, symmetrize=False):
+def solve_spd(A, B):
     """X = A^{-1} B for SPD A (d, d), and the matrix solved. A failed solve is
-    retried with jitter on the diagonal, 10 times larger at each attempt."""
-    if symmetrize:
-        A = 0.5 * (A + A.T)
-
+    retried with JITTER on the diagonal, 10 times larger at each attempt."""
     eps = 0.0
     last_err = None
 
-    for _ in range(max_tries):
+    for _ in range(MAX_TRIES):
         if eps == 0.0:
             A_work = A
         else:
@@ -76,9 +71,9 @@ def solve_spd(A, B, jitter=1e-8, max_tries=3, symmetrize=False):
             return X, A_work
         except RuntimeError as e:
             last_err = e
-            eps = jitter if eps == 0.0 else eps * 10.0
+            eps = JITTER if eps == 0.0 else eps * 10.0
 
-    raise RuntimeError(f"solve_spd failed after {max_tries} attempts: {last_err}")
+    raise RuntimeError(f"solve_spd failed after {MAX_TRIES} attempts: {last_err}")
 
 
 def to_numpy(x):

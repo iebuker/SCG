@@ -1,21 +1,28 @@
 """SCGs by crossfit likelihood ratios. For a pair (g, h), the null is a
 correlation rho_gh(s) that does not depend on s.
 
-Split the spots into D0 and D1 and fit SCR to D1. With z_i the pair at spot i
-of D0 over its predicted SDs,
+Split the spots into D0 and D1 and fit SCR to D1. Each gene's dispersion is the
+mean squared Pearson residual of that fit over the spots of D1,
+
+    c_g = (1 / |D1|) sum_{i in D1} (y_ig / sdhat_ig)^2,
+
+and with z_ig = y_ig / (sdhat_ig sqrt(c_g)), the pair at spot i of D0 over its
+predicted SDs rescaled by the dispersion,
 
     log U = sum_{i in D0} log N(z_i | 0, R(rhohat_i))
             - max_Psi sum_{i in D0} log N(z_i | 0, Psi),
 
 rhohat_i the predicted correlation, R(rho) the 2 x 2 correlation matrix and Psi
-one covariance for all spots. E averages U and its value with D0 and D1 swapped
+one covariance for all spots. The null lets each gene's variance take any constant
+factor through Psi; c_g gives the alternative the same freedom, estimated from D1,
+so a predicted SD that is too small by a constant factor does not count against it. E averages U and its value with D0 and D1 swapped
 (Wasserman, Ramdas and Balakrishnan, 2020, eq. 10). Under the null E has mean at
 most 1 when the predicted SDs are right up to a constant per gene, so
 P(E >= 1 / alpha) <= alpha. Pairs are selected by e-BH (Wang and Ramdas, 2022),
 which needs no assumption on the dependence between pairs.
 
-The lengthscale, the basis, the starting values and the fit for D0 all come from
-the expression of D1 alone; only the coordinates of D0 are used before the test."""
+The lengthscale, the basis, the starting values, the fit and the dispersions for D0
+all come from the expression of D1 alone; only the coordinates of D0 are used before the test."""
 
 import copy
 
@@ -27,6 +34,8 @@ from .hsgp import HSGPBasis, clipped_lengthscale
 from .model import cavi, scr_init
 
 __all__ = ["identify_scgs", "ebh_qvalues", "correlation_surfaces"]
+
+CHUNK = 1000  # spots at a time, to bound memory
 
 
 def ebh_qvalues(log_e):
@@ -66,7 +75,7 @@ def _predict_xi(store, Phi, L, K):
     return mu, var
 
 
-def correlation_surfaces(params, Phi=None, store=None, chunk=1000):
+def correlation_surfaces(params, Phi=None, store=None):
     """SDs (n, p) and correlations (n, E) of the posterior mean of Sigma(s), on the
     CPU, pairs in the order of np.triu_indices(p, 1). At the fitted spots, or at the
     rows of Phi (n, M) given the xi_store of the fit."""
@@ -75,30 +84,48 @@ def correlation_surfaces(params, Phi=None, store=None, chunk=1000):
     iu = torch.triu_indices(p, p, 1, device=params["mu_Theta"].device)
     n = len(params["mu_Xi"]) if Phi is None else len(Phi)
     parts = []
-    for i in range(0, n, chunk):
+    for i in range(0, n, CHUNK):
         xi = (
-            (params["mu_Xi"][i : i + chunk], params["var_Xi"][i : i + chunk])
+            (params["mu_Xi"][i : i + CHUNK], params["var_Xi"][i : i + CHUNK])
             if Phi is None
-            else _predict_xi(store, Phi[i : i + chunk], L, K)
+            else _predict_xi(store, Phi[i : i + CHUNK], L, K)
         )
         parts.append([x.cpu() for x in _mean_sd_corr(params, *xi, iu)])
     sd, rho = zip(*parts)
     return torch.cat(sd), torch.cat(rho)
 
 
-def _log_ratio(Y, Phi, params, store, iu, chunk):
+def _dispersion(Y, params):
+    """c (p,): c_g = mean_i (y_ig / sd_ig)^2 over the spots of Y (n, p), the spots the
+    fit params was fitted to, sd_ig the SD of the posterior mean of Sigma(s_i)."""
+    n, p = Y.shape
+    none = torch.zeros(2, 0, dtype=torch.long, device=Y.device)  # no pairs needed
+    total = torch.zeros(p, device=Y.device, dtype=Y.dtype)
+    for i in range(0, n, CHUNK):
+        sd, _ = _mean_sd_corr(
+            params,
+            params["mu_Xi"][i : i + CHUNK],
+            params["var_Xi"][i : i + CHUNK],
+            none,
+        )
+        total += ((Y[i : i + CHUNK] / sd) ** 2).sum(0)
+    return total / n
+
+
+def _log_ratio(Y, Phi, params, store, iu, scale):
     """log U for every pair. Y and Phi are the held-out spots, params and store the
-    fit to the others. The maximizing Psi is the second moment S of z, where the
-    log-likelihood is -n log|S| / 2 - n, dropping n log(2 pi) as in the first term."""
+    fit to the others, scale (p,) = sqrt(c) multiplies the predicted SDs. The
+    maximizing Psi is the second moment S of z, where the log-likelihood is
+    -n log|S| / 2 - n, dropping n log(2 pi) as in the first term."""
     n, p = Y.shape
     L, K = params["mu_Theta"].shape[1], params["mu_eta"].shape[1]
     ll_vary = torch.zeros(iu.shape[1], device=Y.device, dtype=Y.dtype)
     S = torch.zeros(p, p, device=Y.device, dtype=Y.dtype)
-    for i in range(0, n, chunk):
+    for i in range(0, n, CHUNK):
         sd, rho = _mean_sd_corr(
-            params, *_predict_xi(store, Phi[i : i + chunk], L, K), iu
+            params, *_predict_xi(store, Phi[i : i + CHUNK], L, K), iu
         )
-        Z = Y[i : i + chunk] / sd
+        Z = Y[i : i + CHUNK] / (sd * scale)
         S += Z.T @ Z / n
         a, b, w = Z[:, iu[0]], Z[:, iu[1]], 1.0 - rho**2
         ll_vary += (
@@ -117,12 +144,9 @@ def identify_scgs(
     ell=None,
     kernel="matern32",
     basis_kwargs=None,
-    params=None,
     cavi_kwargs=None,
     alpha=0.1,
     seed=0,
-    gene_names=None,
-    chunk=1000,
     record=None,
 ):
     (
@@ -135,10 +159,10 @@ def identify_scgs(
     of scr.HSGPBasis (m, c) and cavi_kwargs goes to scr.cavi. seed draws the split.
     attrs["halves"] records ell, c and m of the two fits.
 
-    With params, the fit to all spots, spatial_sd is the SD over spots of the fitted
-    correlation: an effect size, not used in the decision. chunk spots are processed
-    at a time. A list given as record receives a dict per half: the spots in test and
-    train, the basis at all spots, the fit, its xi_store, the acf fit and log_u (E,)."""
+    A list given as record receives a dict per half: the spots in test and train,
+    the basis at all spots, the fit, its xi_store, the acf fit, the dispersions c (p,)
+    and log_u (E,). Genes are numbered from 0 as the columns of Y; an effect size is
+    the SD over spots of scr.correlation_surfaces of the fit to all spots."""
         ""
     )
     n, p = Y.shape
@@ -172,16 +196,18 @@ def identify_scgs(
                 Y[train].cpu().numpy(), device=Y.device, dtype=Y.dtype, **init_kwargs
             )
             store = {}
-            fit = cavi(
-                Y[train],
-                None,
-                init,
-                basis=half,
-                xi_store=store,
-                **{"verbose": False, **(cavi_kwargs or {})},
-            )
+            fit = cavi(Y[train], init, half, xi_store=store, **(cavi_kwargs or {}))
+            c = _dispersion(Y[train], fit["params"])
+            halves[-1]["dispersion_mean"] = float(c.mean())
             log_r.append(
-                _log_ratio(Y[test], basis.Phi[test], fit["params"], store, iu, chunk)
+                _log_ratio(
+                    Y[test],
+                    basis.Phi[test],
+                    fit["params"],
+                    store,
+                    iu,
+                    torch.sqrt(c),
+                )
             )
             if record is not None:
                 record.append(
@@ -193,13 +219,13 @@ def identify_scgs(
                         xi_store=store,
                         ell_acf=ell_acf,
                         acf=acf,
+                        dispersion=c,
                         log_u=log_r[-1],
                     )
                 )
         log_e = (torch.logaddexp(*log_r) - np.log(2.0)).cpu().numpy()
 
-        names = np.arange(p) if gene_names is None else np.asarray(gene_names)
-        g, h = names[iu[0].cpu().numpy()], names[iu[1].cpu().numpy()]
+        g, h = iu[0].cpu().numpy(), iu[1].cpu().numpy()
         q = ebh_qvalues(log_e)
         out = pd.DataFrame(
             {
@@ -212,8 +238,5 @@ def identify_scgs(
                 "scg": q <= alpha,
             }
         )
-        if params is not None:
-            _, rho = correlation_surfaces(params, chunk=chunk)
-            out["spatial_sd"] = rho.std(0).numpy()
     out.attrs["halves"] = halves
     return out

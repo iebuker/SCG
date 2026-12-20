@@ -4,7 +4,8 @@
 
 so y_i ~ N(0, Lambda_i Lambda_i^T + diag(sigma^2)) with Lambda_i = Theta Xi_i.
 Theta (p, L) has the multiplicative gamma prior of Bhattacharya and Dunson
-(2011) and each field Xi[:, r, k] a zero-mean GP prior. Each update sets one
+(2011) and each field Xi[:, r, k] a zero-mean GP prior, in the Hilbert-space
+approximation of scr.hsgp. Each update sets one
 block of q to its optimum given the others, so the ELBO never decreases.
 
 mu_* and Sigma_* (or var_*) are variational means and covariances; a_*, b_* are
@@ -16,6 +17,7 @@ import numpy as np
 import torch
 from sklearn.decomposition import SparsePCA
 
+from .elbo import elbo_hsgp
 from .utils import (
     DEVICE,
     DTYPE,
@@ -24,6 +26,8 @@ from .utils import (
     l2,
     solve_spd,
 )
+
+ELBO_EVERY = 10  # sweeps between evaluations of the ELBO (each costs 0.1-0.25 of a sweep)
 
 __all__ = [
     "compute_M",
@@ -34,10 +38,12 @@ __all__ = [
     "update_phi",
     "update_delta",
     "update_sigma",
-    "update_xi",
     "cavi",
     "scr_init",
 ]
+
+
+SPCA_RIDGE_ALPHA = 0.01  # ridge penalty of the sparse PCA start
 
 
 def compute_M(mu_Theta, Sigma_Theta_list, a_sigma, b_sigma):
@@ -240,7 +246,7 @@ def update_Theta(
         Prec = 0.5 * (Prec + Prec.T)
 
         # Sigma_g = Prec^{-1}
-        Sigma_g, _ = solve_spd(Prec, I_L, jitter=1e-10, symmetrize=False)
+        Sigma_g, _ = solve_spd(Prec, I_L)
 
         mu_g = e_sig_inv_g * (E_Gamma.T @ Y[:, g])  # (L,)
         mu_g = Sigma_g @ mu_g
@@ -365,107 +371,28 @@ def update_sigma(
     return a_sigma, b_sigma
 
 
-def update_xi(
-    Y,
-    Kmat,
-    mu_Theta,
-    Sigma_Theta_list,
-    mu_eta,
-    Sigma_eta_list,
-    mu_Xi,
-    var_Xi,
-    a_sigma,
-    b_sigma,
-    jitter=1e-8,
-):
-    """Slice Xi[:, r, k] under the exact GP prior N(0, K), one after another:
-
-        S = (K^{-1} + diag(alpha))^{-1} = K - K W^{-1} K,  W = K + diag(1 / alpha),
-        mean S b,  variances diag(K) - colsum((L^{-1} K)^2),  W = L L^T,
-
-    alpha and b from xi_moment_terms. O(n^3) per slice: the reference for
-    scr.hsgp.update_xi_hsgp. mu_Xi and var_Xi are changed in place."""
-    n, p = Y.shape
-    p2, L = mu_Theta.shape
-    assert p2 == p
-    n2, K = mu_eta.shape
-    assert n2 == n
-    assert mu_Xi.shape == (n, L, K)
-    assert var_Xi.shape == (n, L, K)
-    assert a_sigma.shape[0] == p and b_sigma.shape[0] == p
-    assert Kmat.shape == (n, n)
-
-    Mth, Me, Yw, C = xi_moment_terms(
-        Y, mu_Theta, Sigma_Theta_list, mu_eta, Sigma_eta_list, mu_Xi, a_sigma, b_sigma
-    )
-
-    # Working matrix W = Kmat + diag(...); only its diagonal changes per slice.
-    W = Kmat.clone()
-    base_diag = W.diagonal().clone()  # diag(Kmat) as baseline
-
-    for k in range(K):
-        for r in range(L):
-            # alpha_i = M_rr E[eta_ik^2]
-            denom = torch.clamp(Mth[r, r] * Me[:, k, k], min=1e-12)
-            invAlpha = torch.clamp(1.0 / denom, max=1e12)  # (n,)
-            W.diagonal().copy_(base_diag + jitter + invAlpha)
-
-            # right-hand side with second moments of Theta and eta
-            own = Mth[r, r] * Me[:, k, k] * mu_Xi[:, r, k]
-            bvec = mu_eta[:, k] * Yw[:, r] - (C[:, r, k] - own)  # (n,)
-            Kb = Kmat @ bvec  # (n,)
-
-            # One Cholesky factorisation per slice gives the mean and the exact
-            # marginal variances diag(S), S = K - K W^{-1} K.
-            Lw, info = torch.linalg.cholesky_ex(W)
-            extra = jitter
-            while int(info) != 0:
-                extra *= 10.0
-                W.diagonal().add_(extra)
-                Lw, info = torch.linalg.cholesky_ex(W)
-            mvec = Kb - Kmat @ torch.cholesky_solve(Kb.unsqueeze(-1), Lw).squeeze(-1)
-            A = torch.linalg.solve_triangular(Lw, Kmat, upper=False)  # L^{-1} K
-            vdiag = base_diag - (A * A).sum(0)
-
-            # Variances must be non-negative; clamp numerical undershoot to 0.
-            vdiag = torch.clamp(vdiag, min=0.0)
-
-            # keep the coupling terms current for the next slice
-            delta = mvec - mu_Xi[:, r, k]
-            C += Mth[:, r][None, :, None] * (delta[:, None] * Me[:, k, :])[:, None, :]
-
-            mu_Xi[:, r, k] = mvec
-            var_Xi[:, r, k] = vdiag
-
-    return mu_Xi, var_Xi
-
-
-def cavi(
-    Y,
-    Kmat,
-    init,
-    max_iter=500,
-    min_iter=10,
-    tol=0.0,
-    verbose=True,
-    basis=None,
-    xi_store=None,
-    track_elbo=False,
-):
-    """max_iter sweeps of CAVI, in the order eta, Theta, phi, delta, Xi, sigma^2.
+def cavi(Y, init, basis, *, min_iter=100, max_iter=1000, tol=1e-6, xi_store=None):
+    """Sweeps of CAVI, in the order eta, Theta, phi, delta, Xi, sigma^2, with the
+    fields under the HSGP prior of basis (scr.HSGPBasis).
 
     Y: (n, p), on the device and dtype of init (scr.scr_init). init["a_delta"] must
-    be the prior shapes of delta. The fields use the HSGP prior of basis
-    (scr.HSGPBasis) or, without one, the exact prior covariance Kmat (n, n).
+    be the prior shapes of delta.
 
-    trace["L2_rel"] is the relative change of the means of Theta, Xi and
-    1 / sigma^2 in a sweep. It becomes small long before the fitted correlations
-    settle, so by default (tol = 0) it does not stop the loop; with tol > 0 the loop
-    stops after three sweeps in a row at or below tol, from min_iter on.
+    The ELBO is computed every ELBO_EVERY sweeps and at the last. From min_iter on,
+    the fit stops at the first such sweep t with
 
-    With a basis, xi_store receives E[beta_rk] and the Cholesky factor of its
-    precision at the last sweep, and track_elbo records the ELBO every sweep (True)
-    or every track_elbo-th one. Returns {"params": ..., "trace": ...}."""
+        |ELBO_t - ELBO_{t - ELBO_EVERY}| / |ELBO_t| <= tol,
+
+    and otherwise after max_iter sweeps; tol = 0 runs exactly max_iter. The means of
+    Theta and Xi keep drifting along directions that leave Sigma(s) unchanged
+    (Theta R, R^{-1} Xi), so their relative change, trace["L2_rel"], is recorded but
+    not used to stop.
+
+    xi_store receives E[beta_rk] and the Cholesky factor of its precision at the
+    last sweep. Returns {"params": ..., "trace": ...}; trace["converged"] says
+    whether the ELBO rule stopped the fit."""
+    from .hsgp import update_xi_hsgp  # scr.hsgp imports this module
+
     with torch.no_grad():
         mu_Theta = init["mu_Theta"]
         mu_eta = init["mu_eta"]
@@ -485,7 +412,8 @@ def cavi(
         b0 = init["b0"]
         prior_prec = init.get("prior_prec", None)
 
-        _store = {}
+        store = xi_store if xi_store is not None else {}
+        trace_converged = False
         trace = {
             "iter": [],
             "L2_rel": [],
@@ -497,9 +425,6 @@ def cavi(
             "d_sigma": [],
             "max_delta": [],
         }
-
-        # consecutive sweeps at or below tol
-        num_good = 0
 
         for it in range(1, max_iter + 1):
             mu_eta_old = mu_eta.clone()
@@ -546,36 +471,19 @@ def cavi(
             )
 
             # xi
-            if basis is None:
-                mu_Xi, var_Xi = update_xi(
-                    Y,
-                    Kmat,
-                    mu_Theta,
-                    Sigma_Theta_list,
-                    mu_eta,
-                    Sigma_eta_list,
-                    mu_Xi,
-                    var_Xi,
-                    a_sigma,
-                    b_sigma,
-                    jitter=1e-8,
-                )
-            else:
-                from .hsgp import update_xi_hsgp
-
-                mu_Xi, var_Xi = update_xi_hsgp(
-                    Y,
-                    basis,
-                    mu_Theta,
-                    Sigma_Theta_list,
-                    mu_eta,
-                    Sigma_eta_list,
-                    mu_Xi,
-                    var_Xi,
-                    a_sigma,
-                    b_sigma,
-                    store=xi_store if xi_store is not None else _store,
-                )
+            mu_Xi, var_Xi = update_xi_hsgp(
+                Y,
+                basis,
+                mu_Theta,
+                Sigma_Theta_list,
+                mu_eta,
+                Sigma_eta_list,
+                mu_Xi,
+                var_Xi,
+                a_sigma,
+                b_sigma,
+                store=store,
+            )
 
             # sigma
             a_sigma, b_sigma = update_sigma(
@@ -611,20 +519,6 @@ def cavi(
             denominator = theta_sqrt**2 + xi_sqrt**2 + sig_sqrt**2
             agg_metric = math.sqrt(numerator / denominator) if denominator > 0 else 0.0
 
-            if verbose:
-                msg = (
-                    f"iter {it}"
-                    f" | L2_rel = {agg_metric:.3e}"
-                    f" | max_d = {max_delta:.1e}"
-                    f" | d_eta = {d_eta:.1e}"
-                    f", d_theta = {d_theta:.1e}"
-                    f", d_phi = {d_phi:.1e}"
-                    f", d_delta = {d_delta:.1e}"
-                    f", d_xi = {d_xi:.1e}"
-                    f", d_sigma = {d_sigma:.1e}"
-                )
-                print(msg, flush=True)
-
             trace["iter"].append(it)
             trace["L2_rel"].append(agg_metric)
             trace["d_eta"].append(d_eta)
@@ -634,51 +528,37 @@ def cavi(
             trace["d_xi"].append(d_xi)
             trace["d_sigma"].append(d_sigma)
             trace["max_delta"].append(max_delta)
-            stop = False
-            if it >= min_iter:
-                if agg_metric <= tol:
-                    num_good += 1
-                else:
-                    num_good = 0
-                stop = num_good >= 3
 
-            if track_elbo and basis is not None:
-                every = 1 if track_elbo is True else max(int(track_elbo), 1)
-                if it % every == 0 or it == max_iter or stop:
-                    from .elbo import elbo_hsgp
-
-                    st = dict(
-                        mu_Theta=mu_Theta,
-                        Sigma_Theta_list=Sigma_Theta_list,
-                        mu_eta=mu_eta,
-                        Sigma_eta_list=Sigma_eta_list,
-                        mu_Xi=mu_Xi,
-                        var_Xi=var_Xi,
-                        a_phi=a_phi,
-                        b_phi=b_phi,
-                        a_delta=a_delta,
-                        b_delta=b_delta,
-                        a_delta_prior=a_delta_prior,
-                        a_sigma=a_sigma,
-                        b_sigma=b_sigma,
-                        a0=a0,
-                        b0=b0,
-                        nu=nu,
-                    )
-                    store_now = xi_store if xi_store is not None else _store
-                    trace.setdefault("elbo", []).append(
-                        elbo_hsgp(Y, st, basis, store_now)
-                    )
-                    trace.setdefault("elbo_iter", []).append(it)
-
-            if stop:
-                if verbose:
-                    print(
-                        f">> stopping at iter {it} because agg_metric <= tol "
-                        f"for {num_good} consecutive iterations "
-                        f"(agg_metric={agg_metric:.3e}, tol={tol}, min_iter={min_iter})"
-                    )
-                break
+            if it % ELBO_EVERY == 0 or it == max_iter:
+                st = dict(
+                    mu_Theta=mu_Theta,
+                    Sigma_Theta_list=Sigma_Theta_list,
+                    mu_eta=mu_eta,
+                    Sigma_eta_list=Sigma_eta_list,
+                    mu_Xi=mu_Xi,
+                    var_Xi=var_Xi,
+                    a_phi=a_phi,
+                    b_phi=b_phi,
+                    a_delta=a_delta,
+                    b_delta=b_delta,
+                    a_delta_prior=a_delta_prior,
+                    a_sigma=a_sigma,
+                    b_sigma=b_sigma,
+                    a0=a0,
+                    b0=b0,
+                    nu=nu,
+                )
+                elbo = trace.setdefault("elbo", [])
+                elbo.append(elbo_hsgp(Y, st, basis, store))
+                trace.setdefault("elbo_iter", []).append(it)
+                if (
+                    tol > 0
+                    and it >= min_iter
+                    and len(elbo) > 1
+                    and abs(elbo[-1] - elbo[-2]) <= tol * abs(elbo[-1])
+                ):
+                    trace_converged = True
+                    break
 
         params = {
             "mu_eta": mu_eta,
@@ -695,6 +575,7 @@ def cavi(
             "b_sigma": b_sigma,
         }
 
+        trace["converged"] = trace_converged
         return {"params": params, "trace": trace}
 
 
@@ -707,9 +588,7 @@ def scr_init(
     a0,
     b0,
     nu,
-    spca_center=True,
     spca_alpha=1.0,
-    spca_ridge_alpha=0.01,
     device=None,
     dtype=None,
 ):
@@ -723,7 +602,8 @@ def scr_init(
 
     a_delta holds the prior shapes of delta, (a1, a2) or one per column; b_delta is
     only the starting rate of q(delta), whose prior rate is 1. a0, b0 and nu are the
-    priors of sigma^2 and phi. spca_* go to sklearn's SparsePCA."""
+    priors of sigma^2 and phi. spca_alpha is the L1 penalty of sklearn's SparsePCA,
+    fitted to the centred Y with ridge_alpha 0.01."""
     if device is None:
         device = DEVICE
     if dtype is None:
@@ -756,13 +636,9 @@ def scr_init(
     else:
         raise ValueError("b_delta must be scalar or length-L.")
 
-    if spca_center:
-        Y_center = Y - Y.mean(axis=0, keepdims=True)
-    else:
-        Y_center = Y
-
+    Y_center = Y - Y.mean(axis=0, keepdims=True)
     spca = SparsePCA(
-        n_components=L, alpha=spca_alpha, ridge_alpha=spca_ridge_alpha, n_jobs=-1
+        n_components=L, alpha=spca_alpha, ridge_alpha=SPCA_RIDGE_ALPHA, n_jobs=-1
     )
     scores = spca.fit_transform(Y_center)  # N x L
     Theta = spca.components_.T  # p x L
