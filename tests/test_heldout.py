@@ -45,8 +45,8 @@ def test_no_calls_when_correlation_is_constant():
 
 
 def test_held_out_expression_does_not_reach_the_fit():
-    """Changing the expression of D0 leaves the lengthscale and fit from D1 unchanged,
-    and changes the other half's."""
+    """Changing the expression of D0 leaves the lengthscale and both fits from D1
+    unchanged, and changes the other half's."""
     Y, S, _ = scr.simulate_modules(2500, seed=0)
     first = np.random.default_rng(0).permutation(len(Y))[: len(Y) // 2]
     Y2 = Y.copy()
@@ -73,8 +73,10 @@ def test_held_out_expression_does_not_reach_the_fit():
             scr.heldout.cavi = cavi
         ells.append([h["ell"] for h in res.attrs["halves"]])
         fits.append([f["params"]["mu_Xi"] for f in seen])
-    assert ells[0][0] == ells[1][0] and torch.equal(fits[0][0], fits[1][0])
-    assert ells[0][1] != ells[1][1] and not torch.equal(fits[0][1], fits[1][1])
+    # fits in order: half 1 and its inner fit, half 2 and its inner fit
+    assert ells[0][0] == ells[1][0]
+    assert torch.equal(fits[0][0], fits[1][0]) and torch.equal(fits[0][1], fits[1][1])
+    assert ells[0][1] != ells[1][1] and not torch.equal(fits[0][2], fits[1][2])
 
 
 def test_record_holds_what_the_test_used():
@@ -132,14 +134,57 @@ def _dense_sigma(params):
     return np.array(out)
 
 
-def test_dispersion_matches_dense():
-    """c_g is the mean of (y_ig / sd_ig)^2 over the training spots, sd from the dense
-    posterior mean of Sigma(s_i)."""
+def test_recalibration_matches_dense():
+    """gamma is the common slope of log y^2 on log sd^2 at the inner spots b, with one
+    intercept per gene, by a dense least-squares solve, sd predicted at b by the fit to
+    the inner spots a; c_g = mean_i y_ig^2 / sd_ig^(2 gamma) over the training half, sd
+    from the dense posterior mean of Sigma(s_i) of the fit to it."""
     Y, half = _toy_half()
+    y = scr.to_numpy(Y)
+    b = half["inner_b"].cpu().numpy()
+    Phi_b = half["basis"].Phi[half["inner_b"]]
+    inner = half["inner_fit"]["params"]
+    sd_b = scr.correlation_surfaces(inner, Phi_b, half["inner_store"])[0].numpy()
+    n, p = sd_b.shape
+    X = np.c_[np.kron(np.eye(p), np.ones((n, 1))), np.log(sd_b**2).T.ravel()]
+    gamma = np.linalg.lstsq(X, np.log(y[b] ** 2).T.ravel(), rcond=None)[0][-1]
+    np.testing.assert_allclose(float(half["gamma"]), gamma, rtol=1e-8)
     train = half["train"].cpu().numpy()
     sd = np.sqrt(np.einsum("igg->ig", _dense_sigma(half["fit"]["params"])))
-    c = ((scr.to_numpy(Y)[train] / sd) ** 2).mean(0)
+    c = (y[train] ** 2 / sd ** (2 * float(half["gamma"]))).mean(0)
     np.testing.assert_allclose(scr.to_numpy(half["dispersion"]), c, rtol=1e-10)
+
+
+def test_inner_split_stays_in_the_training_half():
+    """The inner spots a and b partition the training half."""
+    _, half = _toy_half()
+    inner = torch.cat([half["inner_a"], half["inner_b"]]).sort().values
+    assert torch.equal(inner, half["train"].sort().values)
+
+
+def _slope(true_power, seed=0):
+    """gamma for y_ig = sd_ig^true_power eps_ig, sd a positive field (n, p)."""
+    rng = np.random.default_rng(seed)
+    n, p = 20000, 5
+    sd = np.exp(0.5 * rng.standard_normal((n, 1)) + 0.3 * rng.standard_normal((n, p)))
+    y = sd**true_power * rng.standard_normal((n, p))
+    t = dict(device=scr.DEVICE, dtype=scr.DTYPE)
+    return float(scr.variance_slope(torch.as_tensor(y, **t), torch.as_tensor(sd, **t)))
+
+
+def test_slope_is_one_for_right_variances():
+    """When the predicted SDs are right, gamma is 1."""
+    assert abs(_slope(1.0) - 1.0) < 0.02
+
+
+def test_slope_finds_a_flat_variance_field():
+    """When the true SD is the predicted SD squared, gamma is 2."""
+    assert abs(_slope(2.0) - 2.0) < 0.02
+
+
+def test_slope_is_zero_for_a_spurious_pattern():
+    """When the predicted SDs vary but the true ones do not, gamma is 0."""
+    assert abs(_slope(0.0)) < 0.02
 
 
 def test_log_ratio_matches_dense():
@@ -152,7 +197,8 @@ def test_log_ratio_matches_dense():
     Phi = half["basis"].Phi[half["test"]]
     sd, rho = scr.correlation_surfaces(half["fit"]["params"], Phi, half["xi_store"])
     sd, rho = sd.numpy(), rho.numpy()
-    Z = scr.to_numpy(Y)[test] / (sd * np.sqrt(scr.to_numpy(half["dispersion"])))
+    c, gamma = scr.to_numpy(half["dispersion"]), float(half["gamma"])
+    Z = scr.to_numpy(Y)[test] / (np.sqrt(c) * sd**gamma)
     j, k = np.triu_indices(Y.shape[1], 1)
     want = []
     for e, (a, b) in enumerate(zip(j, k)):

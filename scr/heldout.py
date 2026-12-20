@@ -1,28 +1,35 @@
 """SCGs by crossfit likelihood ratios. For a pair (g, h), the null is a
 correlation rho_gh(s) that does not depend on s.
 
-Split the spots into D0 and D1 and fit SCR to D1. Each gene's dispersion is the
-mean squared Pearson residual of that fit over the spots of D1,
+Split the spots into D0 and D1 and fit SCR to D1. Its predicted variances are
+recalibrated as Var(y_ig) = c_g sdhat_ig^(2 gamma) before the test. gamma is measured
+out of sample within D1: D1 is split again into a and b, SCR is fitted to a, and gamma
+is the common slope of the least-squares regression, on the spots of b,
 
-    c_g = (1 / |D1|) sum_{i in D1} (y_ig / sdhat_ig)^2,
+    log y_ig^2 = a_g + gamma log sdcheck_ig^2 + e_ig,   i in b,
 
-and with z_ig = y_ig / (sdhat_ig sqrt(c_g)), the pair at spot i of D0 over its
-predicted SDs rescaled by the dispersion,
+sdcheck the SDs that the fit to a predicts at b, with one intercept a_g per gene. Then
+c_g = (1 / |D1|) sum_{i in D1} y_ig^2 / sdhat_ig^(2 gamma), sdhat from the fit to D1.
+gamma is near 1 when the predicted variance field has the right shape, above 1 when it is
+flatter than the data and near 0 when its pattern does not carry over to new spots. With
+z_ig = y_ig / (sqrt(c_g) sdhat_ig^gamma), the pair at spot i of D0 over its recalibrated
+SDs,
 
     log U = sum_{i in D0} log N(z_i | 0, R(rhohat_i))
             - max_Psi sum_{i in D0} log N(z_i | 0, Psi),
 
 rhohat_i the predicted correlation, R(rho) the 2 x 2 correlation matrix and Psi
 one covariance for all spots. The null lets each gene's variance take any constant
-factor through Psi; c_g gives the alternative the same freedom, estimated from D1,
-so a predicted SD that is too small by a constant factor does not count against it. E averages U and its value with D0 and D1 swapped
+factor through Psi; the recalibration, estimated from D1, keeps a predicted SD that
+is off in scale or in shape from counting against the alternative. E averages U and
+its value with D0 and D1 swapped
 (Wasserman, Ramdas and Balakrishnan, 2020, eq. 10). Under the null E has mean at
-most 1 when the predicted SDs are right up to a constant per gene, so
+most 1 when the recalibrated SDs are right up to a constant per gene, so
 P(E >= 1 / alpha) <= alpha. Pairs are selected by e-BH (Wang and Ramdas, 2022),
 which needs no assumption on the dependence between pairs.
 
-The lengthscale, the basis, the starting values, the fit and the dispersions for D0
-all come from the expression of D1 alone; only the coordinates of D0 are used before the test."""
+The lengthscale, the basis, the starting values, both fits and the recalibration for
+D0 all come from the expression of D1 alone; only the coordinates of D0 are used before the test."""
 
 import copy
 
@@ -33,7 +40,12 @@ import torch
 from .hsgp import HSGPBasis, clipped_lengthscale
 from .model import cavi, scr_init
 
-__all__ = ["identify_scgs", "ebh_qvalues", "correlation_surfaces"]
+__all__ = [
+    "identify_scgs",
+    "ebh_qvalues",
+    "correlation_surfaces",
+    "variance_slope",
+]
 
 CHUNK = 1000  # spots at a time, to bound memory
 
@@ -95,27 +107,57 @@ def correlation_surfaces(params, Phi=None, store=None):
     return torch.cat(sd), torch.cat(rho)
 
 
-def _dispersion(Y, params):
-    """c (p,): c_g = mean_i (y_ig / sd_ig)^2 over the spots of Y (n, p), the spots the
-    fit params was fitted to, sd_ig the SD of the posterior mean of Sigma(s_i)."""
-    n, p = Y.shape
-    none = torch.zeros(2, 0, dtype=torch.long, device=Y.device)  # no pairs needed
-    total = torch.zeros(p, device=Y.device, dtype=Y.dtype)
-    for i in range(0, n, CHUNK):
-        sd, _ = _mean_sd_corr(
-            params,
-            params["mu_Xi"][i : i + CHUNK],
-            params["var_Xi"][i : i + CHUNK],
-            none,
-        )
-        total += ((Y[i : i + CHUNK] / sd) ** 2).sum(0)
-    return total / n
+def _sd(params, mu_Xi, var_Xi):
+    """SDs (n, p) of the posterior mean of Sigma(s_i), no correlations."""
+    none = torch.zeros(2, 0, dtype=torch.long, device=mu_Xi.device)
+    return _mean_sd_corr(params, mu_Xi, var_Xi, none)[0]
 
 
-def _log_ratio(Y, Phi, params, store, iu, scale):
+def _fitted_sd(params):
+    """sd (n, p) at the fitted spots."""
+    n = len(params["mu_Xi"])
+    return torch.cat(
+        [
+            _sd(params, params["mu_Xi"][i : i + CHUNK], params["var_Xi"][i : i + CHUNK])
+            for i in range(0, n, CHUNK)
+        ]
+    )
+
+
+def _predicted_sd(params, store, Phi):
+    """sd (n, p) at the rows of Phi, spots the fit did not see."""
+    L, K = params["mu_Theta"].shape[1], params["mu_eta"].shape[1]
+    return torch.cat(
+        [
+            _sd(params, *_predict_xi(store, Phi[i : i + CHUNK], L, K))
+            for i in range(0, len(Phi), CHUNK)
+        ]
+    )
+
+
+def variance_slope(Y, sd):
+    """gamma: the slope of log y_ig^2 on log sd_ig^2 by least squares with one intercept
+    per gene, over the spots of Y (n, p) and sd (n, p)."""
+    ly = torch.log((Y**2).clamp_min(torch.finfo(Y.dtype).tiny))
+    x = 2.0 * torch.log(sd)
+    xc, lc = x - x.mean(0), ly - ly.mean(0)
+    return (xc * lc).sum() / (xc * xc).sum()
+
+
+def _fit(Y, rows, basis, init_kwargs, cavi_kwargs):
+    """SCR fitted to the spots rows, and its xi_store."""
+    half = copy.copy(basis)
+    half.Phi = basis.Phi[rows]
+    init = scr_init(
+        Y[rows].cpu().numpy(), device=Y.device, dtype=Y.dtype, **init_kwargs
+    )
+    store = {}
+    return cavi(Y[rows], init, half, xi_store=store, **(cavi_kwargs or {})), store
+
+
+def _log_ratio(Y, Phi, params, store, iu, c, gamma):
     """log U for every pair. Y and Phi are the held-out spots, params and store the
-    fit to the others, scale (p,) = sqrt(c) multiplies the predicted SDs. The
-    maximizing Psi is the second moment S of z, where the log-likelihood is
+    fit to the others; the predicted SDs become sqrt(c) sd^gamma. The maximizing Psi is the second moment S of z, where the log-likelihood is
     -n log|S| / 2 - n, dropping n log(2 pi) as in the first term."""
     n, p = Y.shape
     L, K = params["mu_Theta"].shape[1], params["mu_eta"].shape[1]
@@ -125,7 +167,7 @@ def _log_ratio(Y, Phi, params, store, iu, scale):
         sd, rho = _mean_sd_corr(
             params, *_predict_xi(store, Phi[i : i + CHUNK], L, K), iu
         )
-        Z = Y[i : i + CHUNK] / (sd * scale)
+        Z = Y[i : i + CHUNK] / (torch.sqrt(c) * sd**gamma)
         S += Z.T @ Z / n
         a, b, w = Z[:, iu[0]], Z[:, iu[1]], 1.0 - rho**2
         ll_vary += (
@@ -157,11 +199,14 @@ def identify_scgs(
     (scr.hsgp.clipped_lengthscale); a number, fixed in advance, is used for both.
     init_kwargs holds the arguments of scr.scr_init other than Y, basis_kwargs those
     of scr.HSGPBasis (m, c) and cavi_kwargs goes to scr.cavi. seed draws the split.
-    attrs["halves"] records ell, c and m of the two fits.
+    attrs["halves"] records, for the two fits, ell, c and m of the basis, gamma and the
+    mean of the recalibration c.
 
     A list given as record receives a dict per half: the spots in test and train,
-    the basis at all spots, the fit, its xi_store, the acf fit, the dispersions c (p,)
-    and log_u (E,). Genes are numbered from 0 as the columns of Y; an effect size is
+    the basis at all spots, the fit to the training half and its xi_store, the acf fit,
+    the spots a and b of the inner split with the fit to a and its xi_store, the
+    recalibration c (p,) and gamma, and
+    log_u (E,). Genes are numbered from 0 as the columns of Y; an effect size is
     the SD over spots of scr.correlation_surfaces of the fit to all spots."""
         ""
     )
@@ -190,24 +235,18 @@ def identify_scgs(
             halves.append(
                 dict(ell=ell_half, c=basis.c_d.tolist(), m=basis.m_d.tolist())
             )
-            half = copy.copy(basis)
-            half.Phi = basis.Phi[train]
-            init = scr_init(
-                Y[train].cpu().numpy(), device=Y.device, dtype=Y.dtype, **init_kwargs
+            fit, store = _fit(Y, train, basis, init_kwargs, cavi_kwargs)
+            inner = np.random.default_rng([seed, len(halves)]).permutation(len(train))
+            inner = torch.as_tensor(inner, device=Y.device)
+            a, b = train[inner[: len(train) // 2]], train[inner[len(train) // 2 :]]
+            fit_a, store_a = _fit(Y, a, basis, init_kwargs, cavi_kwargs)
+            gamma = variance_slope(
+                Y[b], _predicted_sd(fit_a["params"], store_a, basis.Phi[b])
             )
-            store = {}
-            fit = cavi(Y[train], init, half, xi_store=store, **(cavi_kwargs or {}))
-            c = _dispersion(Y[train], fit["params"])
-            halves[-1]["dispersion_mean"] = float(c.mean())
+            c = (Y[train] ** 2 / _fitted_sd(fit["params"]) ** (2.0 * gamma)).mean(0)
+            halves[-1].update(gamma=float(gamma), dispersion_mean=float(c.mean()))
             log_r.append(
-                _log_ratio(
-                    Y[test],
-                    basis.Phi[test],
-                    fit["params"],
-                    store,
-                    iu,
-                    torch.sqrt(c),
-                )
+                _log_ratio(Y[test], basis.Phi[test], fit["params"], store, iu, c, gamma)
             )
             if record is not None:
                 record.append(
@@ -219,7 +258,12 @@ def identify_scgs(
                         xi_store=store,
                         ell_acf=ell_acf,
                         acf=acf,
+                        inner_a=a,
+                        inner_b=b,
+                        inner_fit=fit_a,
+                        inner_store=store_a,
                         dispersion=c,
+                        gamma=gamma,
                         log_u=log_r[-1],
                     )
                 )

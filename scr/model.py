@@ -27,7 +27,7 @@ from .utils import (
     solve_spd,
 )
 
-ELBO_EVERY = 10  # sweeps between evaluations of the ELBO (each costs 0.1-0.25 of a sweep)
+ELBO_EVERY = 10  # sweeps between ELBO evaluations, each 0.1-0.25 of a sweep
 
 __all__ = [
     "compute_M",

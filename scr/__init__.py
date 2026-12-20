@@ -24,10 +24,15 @@ from .utils import (
 )
 from . import elbo, hsgp, kernels
 from .simulate import simulate_modules
-from .heldout import correlation_surfaces, ebh_qvalues, identify_scgs
+from .heldout import (
+    correlation_surfaces,
+    ebh_qvalues,
+    identify_scgs,
+    variance_slope,
+)
 from .hsgp import HSGPBasis, check_basis, select_lengthscale
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     "DEVICE",
@@ -49,6 +54,7 @@ __all__ = [
     "cov2cor",
     "simulate_modules",
     "identify_scgs",
+    "variance_slope",
     "correlation_surfaces",
     "ebh_qvalues",
     "to_numpy",

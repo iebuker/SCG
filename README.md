@@ -83,6 +83,11 @@ calls = scr.identify_scgs(Y_t, S, priors, ell=0.5, basis_kwargs=dict(c=2.0))
 the half-range of the coordinates. `"auto"` gives the minimum of Riutort-Mayol et al.
 (2023), with `c` at least 1.5; a smaller value gives a warning.
 
+`scr.identify_scgs` tests each pair by held-out likelihood ratios. Before the test, the
+predicted variances are recalibrated on the training half as `c_g * sd^(2 gamma)`: `gamma`
+is the slope of log squared expression on log predicted variance at training spots that
+an inner fit did not see, and `c_g` the scale per gene.
+
 `scr.cavi` computes the ELBO every 10 sweeps and stops, from `min_iter` (100) on, at the
 first evaluation whose relative change over those 10 sweeps is at most `tol` (1e-6), or
 after `max_iter` (1000) sweeps; `tol=0` runs exactly `max_iter`. `fit["trace"]["converged"]`
