@@ -1,6 +1,8 @@
 """Dense references for the tests: the exact-GP update of Xi that the HSGP update
-approximates. Not part of the package."""
+approximates, and the starting Xi and noise variances spot by spot. Not part of the
+package."""
 
+import numpy as np
 import torch
 
 from scr.model import xi_moment_terms
@@ -79,3 +81,26 @@ def update_xi(
             var_Xi[:, r, k] = vdiag
 
     return mu_Xi, var_Xi
+
+
+def xi_sigma_start(Y, Theta, eta):
+    """scr.model.xi_sigma_start one spot at a time, with Lambda_i Lambda_i^T formed
+    in full: the reference for the vectorised version."""
+    n, p = Y.shape
+    L, K = Theta.shape[1], eta.shape[1]
+    AtA_inv = np.linalg.inv(Theta.T @ Theta)
+    rank = np.linalg.matrix_rank(Theta)
+    mu_Xi = np.zeros((n, L, K))
+    var_Xi = np.zeros((n, L, K))
+    for i in range(n):
+        e2 = eta[i] @ eta[i]
+        if e2 < 1e-12:
+            continue
+        z = AtA_inv @ Theta.T @ Y[i]
+        resid = Y[i] - Theta @ z
+        sig2 = resid @ resid / max(p - rank, 1)
+        mu_Xi[i] = np.outer(z, eta[i]) / e2
+        var_Xi[i] = np.outer(np.sqrt(sig2 * np.diag(AtA_inv)), np.abs(eta[i]) / e2) ** 2
+    cov = np.cov(Y, rowvar=False)
+    diffs = [np.diag(cov - (Theta @ mu_Xi[i]) @ (Theta @ mu_Xi[i]).T) for i in range(n)]
+    return mu_Xi, var_Xi, np.median(np.vstack(diffs), axis=0)

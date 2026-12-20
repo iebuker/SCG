@@ -579,6 +579,38 @@ def cavi(Y, init, basis, *, min_iter=100, max_iter=1000, tol=1e-6, xi_store=None
         return {"params": params, "trace": trace}
 
 
+def xi_sigma_start(Y, Theta, eta):
+    """Starting Xi and noise variances from Y (n, p), Theta (p, L) and eta (n, K).
+
+    z_i = (Theta^T Theta)^{-1} Theta^T y_i (L,), Xi_i = z_i eta_i^T / ||eta_i||^2 (L, K)
+    and var(Xi_i) = sig2_i diag((Theta^T Theta)^{-1}) |eta_i|^T^2 / ||eta_i||^4, with
+    sig2_i = ||y_i - Theta z_i||^2 / max(p - rank(Theta), 1); Xi_i = 0 where
+    ||eta_i||^2 < 1e-12. sigma^2_g is the median over spots of
+    diag(cov(Y) - Lambda_i Lambda_i^T)_g, Lambda_i = Theta Xi_i (p, K), whose
+    diagonal is (Theta z_i)_g^2 / ||eta_i||^2. Returns mu_Xi (n, L, K),
+    var_Xi (n, L, K) and sigma^2 (p,); tests.reference.xi_sigma_start loops over spots."""
+    p = Y.shape[1]
+    AtA = Theta.T @ Theta
+    try:
+        L_AtA = np.linalg.cholesky(AtA)
+        AtA_inv = np.linalg.solve(L_AtA.T, np.linalg.solve(L_AtA, np.eye(len(AtA))))
+    except np.linalg.LinAlgError:
+        AtA_inv = np.linalg.inv(AtA)
+    e2 = (eta**2).sum(1)  # n
+    keep = e2 >= 1e-12
+    # 1 / ||eta_i||^2, and 0 where the spot is skipped
+    w = np.where(keep, 1.0 / np.where(keep, e2, 1.0), 0.0)
+    Z = Y @ (AtA_inv @ Theta.T).T  # n x L, rows z_i
+    resid = Y - Z @ Theta.T
+    sig2 = (resid**2).sum(1) / max(p - np.linalg.matrix_rank(Theta), 1)  # n
+    mu_Xi = Z[:, :, None] * (eta * w[:, None])[:, None, :]
+    se = np.sqrt(sig2[:, None] * np.diag(AtA_inv)[None, :])  # n x L
+    var_Xi = (se[:, :, None] * (np.abs(eta) * w[:, None])[:, None, :]) ** 2
+    lam2 = (Z @ Theta.T) ** 2 * (e2 * w**2)[:, None]  # n x p
+    sigma2 = np.median(np.diag(np.cov(Y, rowvar=False))[None, :] - lam2, axis=0)
+    return mu_Xi, var_Xi, sigma2
+
+
 def scr_init(
     Y,
     L,
@@ -653,54 +685,7 @@ def scr_init(
     mu_Theta_np = Theta  # p x L
     mu_eta_np = scores[:, :K]  # N x K
 
-    Y_GN = Y.T  # p x N
-
-    AtA = mu_Theta_np.T @ mu_Theta_np  # L x L
-    TtY = mu_Theta_np.T @ Y_GN  # L x N
-
-    try:
-        L_AtA = np.linalg.cholesky(AtA)
-        AtA_inv = np.linalg.solve(L_AtA.T, np.linalg.solve(L_AtA, np.eye(L)))
-    except np.linalg.LinAlgError:
-        AtA_inv = np.linalg.inv(AtA)
-
-    mu_Xi_np = np.zeros((N, L, K), dtype=float)
-    var_Xi_np = np.zeros((N, L, K), dtype=float)
-
-    rank_Theta = np.linalg.matrix_rank(mu_Theta_np)
-
-    for i in range(N):
-        etai = mu_eta_np[i, :]  # K
-        e2 = np.dot(etai, etai)
-        if e2 < 1e-12:
-            continue
-
-        zi = AtA_inv @ TtY[:, i]  # L
-
-        resid = Y_GN[:, i] - mu_Theta_np @ zi  # p
-        # guard against p == rank(Theta) (e.g. p == L) -> zero denominator
-        sig2_i = np.dot(resid, resid) / max(p - rank_Theta, 1)
-
-        var_z_diag = sig2_i * np.diag(AtA_inv)  # L
-
-        Xi_i = np.outer(zi, etai) / e2
-        mu_Xi_np[i, :, :] = Xi_i
-
-        se_r = np.sqrt(var_z_diag)  # L
-        se_mat = np.outer(se_r, np.abs(etai) / e2)
-        var_Xi_np[i, :, :] = se_mat**2
-
-    YTY = np.cov(Y, rowvar=False)  # p x p
-
-    diff_list = []
-    for i in range(N):
-        Lambda_i = mu_Theta_np @ mu_Xi_np[i, :, :]  # p x K
-        LambdaLambdaT = Lambda_i @ Lambda_i.T  # p x p
-        diff_diag = np.diag(YTY - LambdaLambdaT)  # p
-        diff_list.append(diff_diag)
-
-    qq = np.vstack(diff_list)  # N x p
-    sigma_est = np.median(qq, axis=0)  # p
+    mu_Xi_np, var_Xi_np, sigma_est = xi_sigma_start(Y, mu_Theta_np, mu_eta_np)
 
     sigma_est = np.maximum(sigma_est, 1e-8)
 
