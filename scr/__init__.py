@@ -1,4 +1,4 @@
-"""Spatial covariance regression (SCR) and spatially co-expressed genes (SCGs)."""
+"""Spatial covariance regression and spatially co-expressed genes."""
 
 from .model import (
     cavi,

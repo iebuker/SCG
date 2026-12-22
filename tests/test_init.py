@@ -1,4 +1,4 @@
-"""The vectorised starting Xi and noise variances against the spot-by-spot loop."""
+"""Test of the starting values."""
 
 import numpy as np
 from reference import xi_sigma_start as xi_sigma_start_dense
@@ -12,7 +12,7 @@ def test_start_matches_spot_by_spot_loop():
     Y = rng.standard_normal((n, p))
     Theta = rng.standard_normal((p, L))
     eta = rng.standard_normal((n, K))
-    eta[3] = 0.0  # a spot whose Xi stays at 0
+    eta[3] = 0.0
     for got, want in zip(
         xi_sigma_start(Y, Theta, eta), xi_sigma_start_dense(Y, Theta, eta)
     ):

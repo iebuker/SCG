@@ -1,4 +1,4 @@
-"""The module simulation's truth, checked against its true covariances."""
+"""Tests of the simulated modules."""
 
 import collections
 
@@ -18,7 +18,7 @@ COUNTS = {
 
 
 def _rho(info):
-    """True correlations (n, E)."""
+    """True correlations, (n, E)."""
     Sigma = info["Sigma_array"]
     d = np.sqrt(np.einsum("ijj->ij", Sigma))
     j, k = info["pairs"].T
@@ -27,7 +27,7 @@ def _rho(info):
 
 @pytest.mark.parametrize("variance_log_sd", [0.0, 0.4])
 def test_truth_matches_the_covariances(variance_log_sd):
-    """A pair is an SCG exactly when its true correlation varies over the spots."""
+    """A pair is an SCG exactly when its correlation varies."""
     for seed in range(20):
         _, _, info = scr.simulate_modules(
             400, seed=seed, variance_log_sd=variance_log_sd
@@ -38,7 +38,7 @@ def test_truth_matches_the_covariances(variance_log_sd):
         assert np.ptp(rho[:, ~scg], axis=0).max() < 1e-12
         assert np.all(rho[:, kind == "zero"] == 0)
         assert np.abs(rho[:, kind == "constant"]).min() > 0.1
-        assert rho[:, scg].std(0).min() > 0.03  # every SCG clearly varies
+        assert rho[:, scg].std(0).min() > 0.03
         changes = (rho.min(0) < 0) & (rho.max(0) > 0)
         off = (rho == 0).any(0)
         assert changes[np.isin(kind, ["switch and sign", "sign reversal"])].all()
@@ -48,7 +48,7 @@ def test_truth_matches_the_covariances(variance_log_sd):
 
 
 def test_null_has_no_scgs():
-    """null=True leaves every correlation constant."""
+    """null=True gives constant correlations."""
     _, _, info = scr.simulate_modules(400, seed=1, null=True, variance_log_sd=0.4)
     assert not info["is_scg"].any()
     assert (info["edge_type"] == "constant").sum() == 105
@@ -56,7 +56,7 @@ def test_null_has_no_scgs():
 
 
 def test_data_follow_the_covariances():
-    """Whitened by the true covariances, the data are standard normal."""
+    """Whitened data are standard normal."""
     Y, _, info = scr.simulate_modules(20000, seed=2, variance_log_sd=0.4)
     z = np.linalg.solve(np.linalg.cholesky(info["Sigma_array"]), Y[..., None])[..., 0]
     assert np.abs(z.T @ z / len(z) - np.eye(40)).max() < 0.05

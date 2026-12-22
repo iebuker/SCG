@@ -1,5 +1,4 @@
-"""Device and dtype defaults, seeding, a jittered SPD solve, and conversion to
-NumPy and to correlations."""
+"""Shared helpers."""
 
 import random
 
@@ -8,7 +7,7 @@ import torch
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-DTYPE = torch.float64  # the CAVI solves need double precision
+DTYPE = torch.float64
 
 __all__ = [
     "DEVICE",
@@ -24,22 +23,22 @@ __all__ = [
 
 
 def frob(A):
-    """||A||_F."""
+    """Frobenius norm."""
     return torch.linalg.norm(A)
 
 
 def frob_array(A, B):
-    """||A - B||_F, the change of a parameter block between sweeps."""
+    """Frobenius norm of A - B."""
     return torch.linalg.norm(A - B)
 
 
 def l2(x):
-    """||x||_2."""
+    """Euclidean norm."""
     return torch.linalg.norm(x)
 
 
 def set_seed(seed):
-    """Seed the Python, NumPy and PyTorch generators."""
+    """Seed Python, NumPy and PyTorch."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -48,13 +47,12 @@ def set_seed(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-JITTER = 1e-10  # solve_spd: first jitter on the diagonal after a failed solve
-MAX_TRIES = 3  # solve_spd: attempts
+JITTER = 1e-10  # first jitter after a failed solve
+MAX_TRIES = 3  # attempts to solve
 
 
 def solve_spd(A, B):
-    """X = A^{-1} B for SPD A (d, d), and the matrix solved. A failed solve is
-    retried with JITTER on the diagonal, 10 times larger at each attempt."""
+    """Solve A X = B, adding jitter to A if needed. Returns X and the matrix used."""
     eps = 0.0
     last_err = None
 
@@ -77,7 +75,7 @@ def solve_spd(A, B):
 
 
 def to_numpy(x):
-    """Tensors, or nested lists of them, as NumPy arrays; anything else unchanged."""
+    """Convert tensors, or lists of tensors, to NumPy arrays."""
     if isinstance(x, torch.Tensor):
         return x.detach().cpu().numpy()
     elif isinstance(x, (list, tuple)):
@@ -87,7 +85,7 @@ def to_numpy(x):
 
 
 def cov2cor(Sigma):
-    """R_jk = Sigma_jk / sqrt(Sigma_jj Sigma_kk), (p, p)."""
+    """Convert a covariance matrix to a correlation matrix."""
     Sigma = np.asarray(Sigma, dtype=float)
     d = np.sqrt(np.diag(Sigma))
     d[d <= 0] = np.inf

@@ -1,33 +1,16 @@
-"""Gene modules with SCGs known by construction, after Setting 1 of CD-PFM.
-
-    y_i ~ N(0, Sigma(s_i)),  Sigma(s) = Lambda(s) Lambda(s)^T + D,
-    Lambda(s) = W * g(s) column by column,  d_j ~ Ga(10, rate 10).
-
-Genes are drawn into four disjoint modules of 8, 8, 8 and 7. Each module has its
-own columns of W, so only genes of one module are correlated. In the two-curve
-modules gene j loads a_j (u_j1 g_1(s), t_j u_j2 g_2(s)), with a_j = +-1,
-u ~ U(0.5, 1.5) and t_j = +1 for four genes, -1 for the other four. With h the
-quintic smooth step and s = (s1, s2):
-
-    R  regional boundary  h((-.30 - s1) / .6), h((s1 - .05) / .6)
-    B  two hotspots       h((.70 - |s - c|) / .35), c = (-.5, .5) and (.5, -.5)
-    G  gradient           h((.60 - s2) / 1.3), h((s2 + .40) / 1.3)
-    C  constant           0.8 (one curve)
-
-The 84 pairs within R, B or G are SCGs. Every other pair has a constant
-correlation: nonzero for the 21 pairs within C, zero for the rest."""
+"""Simulate gene modules with known SCGs."""
 
 import numpy as np
 
 __all__ = ["simulate_modules"]
 
 MODULES = {"R": 8, "B": 8, "G": 8, "C": 7}
-GROUP_A = 4  # genes with t_j = +1 in each two-curve module
+GROUP_A = 4  # genes with a positive second loading per module
 TYPES = ("switch and sign", "switch", "sign reversal", "always on", "constant", "zero")
 
 
 def smooth_step(t):
-    """Quintic smooth step: 0 for t <= 0, 1 for t >= 1, C^2 in between."""
+    """Quintic step from 0 at t = 0 to 1 at t = 1."""
     t = np.clip(t, 0.0, 1.0)
     return t**3 * (10.0 - 15.0 * t + 6.0 * t**2)
 
@@ -39,7 +22,7 @@ def hotspot(S, centre, inner=0.35, outer=0.70):
 
 
 def curves(S):
-    """g(s), (n, 7): two curves each for R, B and G, one for C."""
+    """Curves g(s) that scale the columns of W, (n, 7)."""
     x, y = S.T
     return np.column_stack(
         [
@@ -55,16 +38,14 @@ def curves(S):
 
 
 def simulate_modules(N, p=40, seed=0, null=False, variance_log_sd=0.0):
-    """Y (n, p), S (n, 2) and the truth, on a ceil(sqrt(N))^2 grid over (-1, 1)^2.
+    """Simulate y_i ~ N(0, Sigma(s_i)), Sigma(s) = Lambda(s) Lambda(s)^T + D.
 
-    null=True holds every curve at its root mean square, so there are no SCGs.
-    variance_log_sd > 0 multiplies gene j by exp(variance_log_sd f_j(s)), f_j a
-    smooth field of unit SD: variances then vary over the tissue and no correlation
-    changes.
+    N: number of spots, rounded up to a square grid on (-1, 1)^2. p: genes, at least 31.
+    null: hold every correlation constant.
+    variance_log_sd: SD of a smooth field added to the log SD of each gene.
 
-    The truth is a dict: is_scg (E,), edge_type (E,) and pairs (E, 2) in the order
-    of scr.identify_scgs, module (p,), W (p, 7), g (n, 7), delta_sq (p,) (the
-    variances d_j) and Sigma_array (n, p, p)."""
+    Returns Y (n, p), S (n, 2) and a dict with the truth.
+    """
     sizes = np.array(list(MODULES.values()))
     if p < sizes.sum():
         raise ValueError(f"the modules need p >= {sizes.sum()}")
@@ -80,7 +61,7 @@ def simulate_modules(N, p=40, seed=0, null=False, variance_log_sd=0.0):
     W = np.zeros((p, 7))
     module = np.full(p, "-", dtype="<U1")
     genes, start, col = rng.permutation(p), 0, 0
-    tail = np.zeros(p)  # t_j
+    tail = np.zeros(p)  # sign of the second loading
     for name, size in MODULES.items():
         rows = genes[start : start + size]
         module[rows] = name
@@ -92,7 +73,6 @@ def simulate_modules(N, p=40, seed=0, null=False, variance_log_sd=0.0):
         start, col = start + size, col + (1 if name == "C" else 2)
     delta_sq = rng.gamma(10.0, size=p) / 10.0
 
-    # y = Lambda(s) eta + eps, then the optional rescaling of each gene
     Y = (g * rng.standard_normal((n, 7))) @ W.T + np.sqrt(
         delta_sq
     ) * rng.standard_normal((n, p))
@@ -110,7 +90,7 @@ def simulate_modules(N, p=40, seed=0, null=False, variance_log_sd=0.0):
     same = (module[j] == module[k]) & (module[j] != "-")
     constant = same & ((module[j] == "C") | null)
     is_scg = same & ~constant
-    within = tail[j] == tail[k]  # both curves push the pair the same way
+    within = tail[j] == tail[k]
     gradient = module[j] == "G"
     edge_type = np.full(j.size, "zero", dtype="<U15")
     edge_type[constant] = "constant"

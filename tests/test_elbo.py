@@ -1,4 +1,4 @@
-"""CAVI should never decrease the ELBO, and the ELBO rule should stop the fit."""
+"""Tests of the ELBO and the stopping rule."""
 
 import numpy as np
 import pytest
@@ -10,7 +10,7 @@ from scr.model import ELBO_EVERY
 
 @pytest.mark.parametrize("kernel", ["se", "matern32", "matern52"])
 def test_elbo_never_decreases(data, kernel):
-    """100 sweeps, the ELBO rising between every two evaluations up to rounding."""
+    """The ELBO rises between evaluations."""
     Y, S, init = data
     basis = scr.HSGPBasis(S, 0.4, kernel=kernel)
     out = scr.cavi(Y, _clone_init(init), basis, max_iter=100, tol=0)
@@ -23,8 +23,7 @@ def test_elbo_never_decreases(data, kernel):
 
 
 def test_elbo_rule_stops_the_fit(data):
-    """With tol > 0 the fit stops at the first evaluation from min_iter on whose
-    relative change is at most tol, and tol = 0 runs every sweep."""
+    """The fit stops at the first change of at most tol."""
     Y, S, init = data
     basis = scr.HSGPBasis(S, 0.4)
     out = scr.cavi(Y, _clone_init(init), basis, min_iter=30, max_iter=2000, tol=1e-4)

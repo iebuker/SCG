@@ -9,7 +9,7 @@ from scr.kernels import kernel_matrix
 
 
 def simulate(n_side=20, p=10, ell=0.4, seed=0):
-    """Small dataset drawn from the SCR model: 2 x 2 Matern 5/2 fields."""
+    """Small dataset drawn from the model."""
     rng = np.random.default_rng(seed)
     g = np.linspace(-1.0, 1.0, n_side)
     xx, yy = np.meshgrid(g, g)

@@ -1,13 +1,4 @@
-"""Hilbert-space GP approximation of the fields (Solin and Sarkka, 2020):
-
-    Xi[:, r, k] = Phi beta_rk,  beta_rk ~ N(0, diag(s)),
-
-with Phi (n, m) the Laplacian eigenfunctions of a box around the spots and s the
-kernel's spectral density at the square roots of their eigenvalues. Sizing of
-the box and of m from Riutort-Mayol et al. (2023); see scr.kernels.
-
-q(beta_rk) is a full m x m Gaussian. The other updates need only the mean and
-variance of Xi at each spot, which update_xi_hsgp gives slice by slice."""
+"""Hilbert-space approximation of the Gaussian process fields."""
 
 import copy
 import math
@@ -35,27 +26,24 @@ __all__ = [
     "check_basis",
 ]
 
-MAX_M = 30  # most functions per axis the estimated lengthscale may need
-STABLE_TOL = 0.01  # check_basis: largest mean change on the Fisher z scale
-N_CHECK = 500  # check_basis: spots compared
+MAX_M = 30  # most basis functions per axis
+STABLE_TOL = 0.01  # largest mean change in check_basis
+N_CHECK = 500  # spots compared in check_basis
 
 
 def per_axis(x, dtype, S_half):
-    """A number, or one per axis, as one per axis."""
+    """Repeat a number for every axis."""
     return np.broadcast_to(np.asarray(x, dtype=dtype), S_half.shape).copy()
 
 
 class HSGPBasis:
-    """The basis at the spots S (n, 2) for lengthscale ell, in the units of S.
+    """HSGP basis at the spots S (n, 2) for lengthscale ell.
 
-    m (functions per axis) and c (box half-width over the half-range of S) take a
-    number or one per axis; "auto" gives the minimum of scr.kernels.hsgp_rules, and a
-    smaller number gives a warning. The fields have unit prior variance: the scale of
-    Sigma(s) is carried by Theta.
+    m: basis functions per axis. c: box half-width over the half-range of S. "auto"
+    uses the smallest recommended value; smaller values give a warning.
 
-    Phi (n, m) and prior_var (m,) are the basis and s; m_d and c_d the sizes used;
-    ell_min the smallest lengthscale they represent; valid whether both are at least
-    their minimum."""
+    Phi: (n, m) basis functions. prior_var: (m,) prior variances of the coefficients.
+    """
 
     def __init__(
         self,
@@ -76,7 +64,6 @@ class HSGPBasis:
         c_d = (
             c_min if isinstance(c, str) and c == "auto" else per_axis(c, float, S_half)
         )
-        # k_m c_d S_d / ell functions at the box that is used
         m_min = min_valid_lengthscale(S_half, c_d, 1, kernel) / ell
         m_min = np.ceil(m_min - 1e-9).astype(int)
         m_d = m_min if isinstance(m, str) and m == "auto" else per_axis(m, int, S_half)
@@ -116,7 +103,7 @@ class HSGPBasis:
         self.valid = valid
 
     def kernel_matrix(self):
-        """Phi diag(s) Phi^T, the covariance the basis implies."""
+        """Covariance implied by the basis, (n, n)."""
         return (self.Phi * self.prior_var) @ self.Phi.T
 
 
@@ -133,13 +120,11 @@ def update_xi_hsgp(
     b_sigma,
     store=None,
 ):
-    """Slice Xi[:, r, k] = Phi beta, one after another:
+    """Update every Xi[:, r, k] in turn, changing mu_Xi and var_Xi in place.
 
-        beta ~ N(P^{-1} Phi^T b, P^{-1}),  P = diag(1 / s) + Phi^T diag(alpha) Phi,
-
-    alpha and b from scr.model.xi_moment_terms. O(n m^2 + m^3) per slice. mu_Xi and
-    var_Xi are changed in place. store[(r, k)] = (E[beta], L), P = L L^T, gives
-    the mean and variance of the field at new rows of Phi."""
+    store[(r, k)] receives the mean of the coefficients and the Cholesky factor of
+    their precision.
+    """
     _, L = mu_Theta.shape
     K = mu_eta.shape[1]
     Phi = basis.Phi
@@ -173,7 +158,7 @@ def update_xi_hsgp(
 
 
 def _clone_init(init):
-    """A copy of an initial state, so that a fit does not change it."""
+    """Copy an initial state."""
     return {
         k: (
             v.clone()
@@ -187,7 +172,7 @@ def _clone_init(init):
 
 
 def _fitted_fisher_z(params, idx):
-    """atanh of the fitted correlations at the spots idx, (len(idx), E)."""
+    """Fisher z of the fitted correlations at the spots idx, (len(idx), E)."""
     mu_T = params["mu_Theta"]
     Sig_T = torch.stack(params["Sigma_Theta_list"])
     mu_X, v_X = params["mu_Xi"][idx], params["var_Xi"][idx]
@@ -204,16 +189,17 @@ def _fitted_fisher_z(params, idx):
 
 
 def _timed_fit(Y, init, basis, cavi_kwargs):
-    """The fit from a copy of init, and its seconds."""
+    """Fit from a copy of init. Returns the fit and the seconds taken."""
     t0 = time.time()
     out = cavi(Y, _clone_init(init), basis, **(cavi_kwargs or {}))
     return out, time.time() - t0
 
 
 def clipped_lengthscale(Y, S, kernel="matern32"):
-    """scr.kernels.acf_lengthscale of Y (n, p) at S (n, 2), clipped to [lo, hi]: lo
-    the smallest lengthscale MAX_M functions per axis represent, hi the half-range
-    of S. Returns the clipped and the unclipped value, (lo, hi) and the acf fit."""
+    """Lengthscale from acf_lengthscale, clipped to the range the basis can represent.
+
+    Returns the clipped value, the raw value, the range and the acf fit.
+    """
     _, S_half = half_range(S)
     ell_acf, acf = acf_lengthscale(
         Y.detach().cpu().numpy() if torch.is_tensor(Y) else np.asarray(Y),
@@ -226,15 +212,12 @@ def clipped_lengthscale(Y, S, kernel="matern32"):
 
 
 def select_lengthscale(Y, S, init, *, kernel="matern32", cavi_kwargs=None):
-    """The lengthscale from the data, the basis by the sizing rules, and the fit.
+    """Estimate the lengthscale, build the basis and fit the model.
 
-    ell is scr.kernels.acf_lengthscale, clipped to what MAX_M functions per axis can
-    represent and to the half-range of S. It is not chosen by the ELBO, which in
-    simulations increased with ell even when the true fields were short. cavi_kwargs
-    goes to scr.cavi.
+    Y: (n, p) tensor. S: (n, 2). init: from scr_init. cavi_kwargs: passed to cavi.
 
-    Returns a dict: ell, ell_acf (before clipping), clipped, acf, fit, basis and
-    seconds."""
+    Returns a dict with ell, ell_acf, clipped, acf, fit, basis and seconds.
+    """
     S = np.asarray(S, dtype=float)
     ell, ell_v, _, acf = clipped_lengthscale(Y, S, kernel)
     basis = HSGPBasis(S, ell, kernel=kernel)
@@ -251,10 +234,11 @@ def select_lengthscale(Y, S, init, *, kernel="matern32", cavi_kwargs=None):
 
 
 def check_basis(Y, S, init, selected, extra_m=5, cavi_kwargs=None):
-    """Phase B of Riutort-Mayol et al. (2023, Sect. 4.5) for a select_lengthscale
-    result: refit with extra_m more functions per axis. The basis is adequate if the
-    fitted correlations change by less than STABLE_TOL on the Fisher z scale, on
-    average over N_CHECK spots. Returns m, mean_abs_change_fisher_z, stable, seconds."""
+    """Refit with extra_m more basis functions per axis and compare correlations.
+
+    selected: from select_lengthscale. stable is True when the mean change on the
+    Fisher z scale is below STABLE_TOL.
+    """
     S = np.asarray(S, dtype=float)
     basis = selected["basis"]
     more = HSGPBasis(S, selected["ell"], kernel=basis.kernel, m=basis.m_d + extra_m)

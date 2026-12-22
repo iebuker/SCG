@@ -1,18 +1,4 @@
-"""Stationary kernels, the sizing of the HSGP basis and the data-based
-lengthscale.
-
-Sizing follows Riutort-Mayol et al. (2023, Sect. 4.3.1), per axis d, with S_d
-the half-range of the coordinates and the box [-c_d S_d, c_d S_d]:
-
-    m_d >= k_m c_d / (ell / S_d),  c_d >= max(k_c ell / S_d, 1.5)
-
-    se        k_m = 1.75   k_c = 3.2   (eqs. 18-19)
-    matern52  k_m = 2.65   k_c = 4.1   (eqs. 20-21)
-    matern32  k_m = 3.42   k_c = 4.5   (eqs. 22-23)
-
-The paper's floor for c is 1.2 and is raised to C_MIN = 1.5 here. The basis is zero
-on the boundary of the box, so the prior variance is lowest at the outermost spots;
-a larger c raises it."""
+"""Kernels, HSGP basis sizes and the lengthscale estimate."""
 
 import math
 import warnings
@@ -41,24 +27,18 @@ KERNELS = {
     "matern52": dict(nu=2.5, k_m=2.65, k_c=4.1),
     "matern32": dict(nu=1.5, k_m=3.42, k_c=4.5),
 }
-# The paper's floor for c is 1.2. In 2D that loses up to 0.50 of the matern52 prior
-# variance at the corners of the data (near ell / S = 0.3); 1.5 loses up to 0.09.
 C_MIN = 1.5
 
 
 def _check(kernel):
-    """The constants of a kernel; reject unknown names."""
+    """Constants of a kernel."""
     if kernel not in KERNELS:
         raise ValueError(f"kernel must be one of {sorted(KERNELS)}, got {kernel!r}")
     return KERNELS[kernel]
 
 
 def kernel_matrix(S1, S2=None, ell=0.5, kernel="matern32", jitter=0.0):
-    """K(S1, S2), with r the distance between spots:
-
-    se        exp(-r^2 / (2 ell^2))
-    matern32  (1 + a) exp(-a),            a = sqrt(3) r / ell
-    matern52  (1 + a + a^2 / 3) exp(-a),  a = sqrt(5) r / ell"""
+    """Kernel matrix between S1 and S2 (S1 if None)."""
     _check(kernel)
     S1 = np.asarray(S1, dtype=float)
     same = S2 is None
@@ -77,10 +57,7 @@ def kernel_matrix(S1, S2=None, ell=0.5, kernel="matern32", jitter=0.0):
 
 
 def spectral_density_2d(omega, ell, kernel="matern32"):
-    """Spectral density at |omega| in 2D (Riutort-Mayol et al., 2023, eqs. 1-3):
-
-    se      2 pi ell^2 exp(-ell^2 omega^2 / 2)
-    Matern  4 pi nu (2 nu)^nu ell^{-2 nu} (2 nu / ell^2 + omega^2)^{-(nu + 1)}"""
+    """Spectral density of the kernel in two dimensions at frequency omega."""
     nu = _check(kernel)["nu"]
     omega = np.asarray(omega, dtype=float)
     if kernel == "se":
@@ -90,7 +67,7 @@ def spectral_density_2d(omega, ell, kernel="matern32"):
 
 
 def half_range(S):
-    """The centre of the coordinates and their half-range S_d, per axis."""
+    """Centre and half-range of the coordinates, per axis."""
     S = np.asarray(S, dtype=float)
     center = 0.5 * (S.max(0) + S.min(0))
     half = 0.5 * (S.max(0) - S.min(0))
@@ -99,8 +76,7 @@ def half_range(S):
 
 
 def hsgp_rules(S_half, ell, kernel="matern32"):
-    """The minimum c and m per axis at this lengthscale:
-    c_d = max(k_c ell / S_d, 1.5), m_d = ceil(k_m c_d S_d / ell)."""
+    """Smallest recommended c and m per axis for lengthscale ell."""
     p = _check(kernel)
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     c = np.maximum(p["k_c"] * ell / S_half, C_MIN)
@@ -109,14 +85,14 @@ def hsgp_rules(S_half, ell, kernel="matern32"):
 
 
 def min_valid_lengthscale(S_half, c, m, kernel="matern32"):
-    """The smallest lengthscale m_d functions represent at c_d: k_m c_d S_d / m_d."""
+    """Smallest lengthscale represented by m functions per axis at c."""
     p = _check(kernel)
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     return p["k_m"] * np.asarray(c, dtype=float) * S_half / np.asarray(m, dtype=float)
 
 
 def smallest_lengthscale(S_half, kernel="matern32", max_m=30):
-    """The smallest lengthscale whose m_d is at most max_m on every axis."""
+    """Smallest lengthscale that needs at most max_m functions per axis."""
     S_half = np.atleast_1d(np.asarray(S_half, dtype=float))
     lo, hi = 1e-6 * S_half.max(), 10.0 * S_half.max()
     for _ in range(100):
@@ -129,7 +105,7 @@ def smallest_lengthscale(S_half, kernel="matern32", max_m=30):
 
 
 def correlation_at(h, ell, kernel="matern32"):
-    """The kernel's correlation at distances h."""
+    """Kernel correlation at distances h."""
     _check(kernel)
     h = np.asarray(h, dtype=float)
     if kernel == "se":
@@ -141,10 +117,10 @@ def correlation_at(h, ell, kernel="matern32"):
 
 
 def tiled_covariances(Y, S, per_axis):
-    """Ledoit-Wolf covariances about zero on a per_axis^d grid of tiles, each axis
-    cut at its quantiles: tile centres (per_axis,) * d + (d,) and matrices
-    (per_axis,) * d + (p, p). Tiles with fewer than p / 2 spots (at the border of an
-    irregular section) are NaN."""
+    """Ledoit-Wolf covariances on a grid of per_axis tiles per axis.
+
+    Returns the tile centres and covariances. Tiles with too few spots are NaN.
+    """
     Y = np.asarray(Y, dtype=float)
     S = np.asarray(S, dtype=float)
     n, d = S.shape
@@ -175,9 +151,10 @@ def tiled_covariances(Y, S, per_axis):
 
 
 def grid_variograms(series, max_lag):
-    """rho(h) = 1 - gamma(h) / var for each entry, gamma(h) the variogram over tiles
-    h apart along an axis (Cressie, 1993, Sect. 2.4), over pairs of non-NaN tiles.
-    series: (G,) * d + (E,); returns (max_lag, E)."""
+    """Correlation by lag, 1 - variogram / variance, for each entry of series.
+
+    series: (G,) * d + (E,). Returns (max_lag, E).
+    """
     d = series.ndim - 1
     tiles = tuple(range(d))
     with warnings.catch_warnings():
@@ -206,7 +183,7 @@ def grid_variograms(series, max_lag):
 
 
 def grid_lag_distances(centres, max_lag):
-    """Mean distance between tile centres h apart along an axis."""
+    """Mean distance between tile centres at each lag, (max_lag,)."""
     d = centres.ndim - 1
     out = np.empty(max_lag)
     for h in range(1, max_lag + 1):
@@ -221,26 +198,20 @@ def grid_lag_distances(centres, max_lag):
     return out
 
 
-TARGET_TILES = 60  # acf: most tiles per axis
-TILE_POINTS = 1  # acf: tiles hold about TILE_POINTS * p spots
-TILE_WARN = 15  # acf: warn below this many tiles per axis
-TOP_FRAC = 0.05  # acf: share of the most correlated covariance entries averaged
-RHO_FLOOR = 0.0  # acf: lags kept up to the first at or below this correlation
-N_GRID = 400  # acf: lengthscales tried
+TARGET_TILES = 60  # most tiles per axis
+TILE_POINTS = 1  # spots per tile, as a multiple of p
+TILE_WARN = 15  # warn below this many tiles per axis
+TOP_FRAC = 0.05  # share of covariance entries averaged
+RHO_FLOOR = 0.0  # stop at the first lag with correlation at or below this
+N_GRID = 400  # lengthscales tried
 
 
 def acf_lengthscale(Y, S, kernel="matern32"):
-    """The lengthscale ell minimizing sum_h (lam k(d_h; ell)^2 - rho(h))^2, lam
-    profiled out (after Fox and Dunson, 2015, Appendix C).
+    """Estimate the lengthscale from local covariances.
 
-    rho(h) is the correlation by lag of local covariances on tiles of about
-    TILE_POINTS p spots, averaged over the TOP_FRAC most correlated entries and kept
-    up to the first lag at or below RHO_FLOOR. The kernel enters squared because
-    Sigma(s) is quadratic in the GP fields; lam < 1 absorbs the estimation noise.
-    The covariances are not inverted, so tiles of p spots are enough; larger tiles
-    leave too few lags at small n.
-
-    Y: (n, p), S: (n, d) with d >= 2. Returns ell and the fit."""
+    Fits the squared kernel to the correlation by lag of covariances computed on tiles.
+    Y: (n, p). S: (n, d), d >= 2. Returns the lengthscale and the details of the fit.
+    """
     _check(kernel)
     Y = np.asarray(Y, dtype=float)
     S = np.asarray(S, dtype=float)

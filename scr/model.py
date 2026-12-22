@@ -1,15 +1,10 @@
 """Mean-field CAVI for spatial covariance regression.
 
-    y_i = Theta Xi_i eta_i + eps_i,  eta_i ~ N(0, I_K),  eps_i ~ N(0, diag(sigma^2)),
+    y_i = Theta Xi_i eta_i + eps_i,  eta_i ~ N(0, I_K),  eps_i ~ N(0, diag(sigma^2))
 
-so y_i ~ N(0, Lambda_i Lambda_i^T + diag(sigma^2)) with Lambda_i = Theta Xi_i.
-Theta (p, L) has the multiplicative gamma prior of Bhattacharya and Dunson
-(2011) and each field Xi[:, r, k] a zero-mean GP prior, in the Hilbert-space
-approximation of scr.hsgp. Each update sets one
-block of q to its optimum given the others, so the ELBO never decreases.
-
-mu_* and Sigma_* (or var_*) are variational means and covariances; a_*, b_* are
-gamma shapes and rates, and inverse-gamma ones for sigma^2."""
+Theta: (p, L), Xi: (n, L, K), eta: (n, K). mu_* and Sigma_* (or var_*) are variational
+means and covariances (or variances); a_* and b_* are shapes and rates.
+"""
 
 import math
 
@@ -27,7 +22,7 @@ from .utils import (
     solve_spd,
 )
 
-ELBO_EVERY = 10  # sweeps between ELBO evaluations, each 0.1-0.25 of a sweep
+ELBO_EVERY = 10  # sweeps between ELBO evaluations
 
 __all__ = [
     "compute_M",
@@ -43,24 +38,21 @@ __all__ = [
 ]
 
 
-SPCA_RIDGE_ALPHA = 0.01  # ridge penalty of the sparse PCA start
+SPCA_RIDGE_ALPHA = 0.01  # ridge penalty of the sparse PCA
 
 
 def compute_M(mu_Theta, Sigma_Theta_list, a_sigma, b_sigma):
-    """M = E[Theta^T diag(1 / sigma^2) Theta]
-    = sum_g E[1 / sigma_g^2] (mu_g mu_g^T + Sigma_g), (L, L)."""
+    """E[Theta^T diag(1 / sigma^2) Theta], (L, L)."""
     p, L = mu_Theta.shape
     assert a_sigma.shape[0] == p
     assert b_sigma.shape[0] == p
 
-    e_sigma_inv = a_sigma / b_sigma  # p
+    e_sigma_inv = a_sigma / b_sigma  # (p,)
 
-    # mean part: mu_Theta^T diag(e_sigma_inv) mu_Theta
-    W = mu_Theta * e_sigma_inv.unsqueeze(1)  # p x L
-    M = mu_Theta.T @ W  # L x L
+    W = mu_Theta * e_sigma_inv.unsqueeze(1)  # (p, L)
+    M = mu_Theta.T @ W  # (L, L)
 
-    # variance part: sum_g e_sigma_inv[g] * Sigma_Theta[g] (vectorized)
-    Sig_Theta = torch.stack(Sigma_Theta_list, dim=0)  # p x L x L
+    Sig_Theta = torch.stack(Sigma_Theta_list, dim=0)  # (p, L, L)
     M = M + torch.einsum("g,glm->lm", e_sigma_inv, Sig_Theta)
 
     return M
@@ -69,16 +61,11 @@ def compute_M(mu_Theta, Sigma_Theta_list, a_sigma, b_sigma):
 def xi_moment_terms(
     Y, mu_Theta, Sigma_Theta_list, mu_eta, Sigma_eta_list, mu_Xi, a_sigma, b_sigma
 ):
-    """The terms that couple the slices of Xi in their updates:
+    """Terms shared by the updates of Xi.
 
-        M (L, L)       sum_g E[1 / sigma_g^2] E[theta_g theta_g^T]
-        Me (n, K, K)   E[eta_i eta_i^T]
-        Yw (n, L)      sum_g E[1 / sigma_g^2] y_ig mu_g
-        C (n, L, K)    M mu_Xi_i Me_i
-
-    Slice (r, k) has precision alpha_i = M_rr Me_i,kk and linear term
-    b_i = mu_eta_ik Yw_ir - (C_irk - alpha_i mu_Xi_irk). When the slice moves by d,
-    C_i gains the outer product of M[:, r] and d_i Me_i[k, :]."""
+    Returns M (L, L), Me = E[eta_i eta_i^T] (n, K, K), Yw (n, L) and
+    C = M mu_Xi_i Me_i (n, L, K).
+    """
     M = compute_M(mu_Theta, Sigma_Theta_list, a_sigma, b_sigma)
     Sig_e = torch.stack(Sigma_eta_list, dim=0)
     Me = Sig_e + mu_eta[:, :, None] * mu_eta[:, None, :]
@@ -89,30 +76,27 @@ def xi_moment_terms(
 
 
 def compute_Gamma_moments(mu_eta, Sigma_eta_list, mu_Xi, var_Xi):
-    """With Gamma_i = Xi_i eta_i, E[Gamma_i] = mu_Xi_i mu_eta_i as (n, L) and
+    """Moments of Gamma_i = Xi_i eta_i.
 
-        sum_i E[Gamma_i Gamma_i^T] = sum_i mu_Xi_i Me_i mu_Xi_i^T
-            + diag_r(sum_ik var_Xi_irk Me_i,kk), (L, L),
-
-    Me_i = E[eta_i eta_i^T]."""
+    Returns E[Gamma_i] (n, L) and sum_i E[Gamma_i Gamma_i^T] (L, L).
+    """
     device = mu_eta.device
 
     n, K = mu_eta.shape
     _, L, K2 = mu_Xi.shape
     assert K2 == K
 
-    # Second moment of eta per spot: M_eta[i] = Sigma_eta[i] + mu_eta[i] mu_eta[i]^T
+    # E[eta_i eta_i^T]
     Sigma_eta = torch.stack(Sigma_eta_list, dim=0)  # (n, K, K)
     M_eta = Sigma_eta + mu_eta.unsqueeze(2) * mu_eta.unsqueeze(1)  # (n, K, K)
 
-    # E[Gamma_i] = mu_Xi_i @ mu_eta_i
+    # E[Gamma_i]
     E_Gamma = torch.einsum("ilk,ik->il", mu_Xi, mu_eta)  # (n, L)
 
-    # E[Gamma Gamma^T] summed over spots: sum_i mu_Xi_i M_eta_i mu_Xi_i^T
+    # sum_i E[Gamma_i Gamma_i^T]
     XiM = torch.einsum("ilk,ikm->ilm", mu_Xi, M_eta)  # (n, L, K)
     E_GtGamma = torch.einsum("ilm,ipm->lp", XiM, mu_Xi)  # (L, L)
 
-    # diagonal addition: sum_i sum_k var_Xi[i,r,k] * M_eta[i,k,k]
     Mdiag = torch.diagonal(M_eta, dim1=1, dim2=2)  # (n, K)
     diag_corr = (var_Xi * Mdiag.unsqueeze(1)).sum(dim=(0, 2))  # (L,)
     idx = torch.arange(L, device=device)
@@ -125,12 +109,7 @@ def compute_Gamma_moments(mu_eta, Sigma_eta_list, mu_Xi, var_Xi):
 def update_eta(
     Y, mu_Theta, Sigma_Theta_list, mu_Xi, var_Xi, a_sigma, b_sigma, prior_prec=None
 ):
-    """eta_i ~ N(m_i, S_i), all spots at once, with
-
-        S_i^{-1} = prior_prec + E[Xi_i^T M Xi_i],
-        m_i = S_i mu_Xi_i^T mu_Theta^T diag(E[1 / sigma^2]) y_i,
-
-    M as in compute_M. Returns the means (n, K) and a list of n covariances."""
+    """Update q(eta). Returns the means (n, K) and a list of n covariances."""
     device = Y.device
     dtype = Y.dtype
 
@@ -155,16 +134,14 @@ def update_eta(
 
     I_K = torch.eye(K, device=device, dtype=dtype)
 
-    # All spots at once: Prec_i = PriorPrec + mu_Xi_i^T M mu_Xi_i
-    #                            + diag(diag(M) @ var_Xi_i) + 1e-8 I
+    # posterior precisions
     Prec = torch.einsum("ilk,lm,imj->ikj", mu_Xi, M, mu_Xi)  # (n, K, K)
     trow = torch.einsum("l,ilk->ik", diag_M, var_Xi)  # (n, K)
     Prec = Prec + PriorPrec + 1e-8 * I_K
     Prec.diagonal(dim1=1, dim2=2).add_(trow)
     Prec = 0.5 * (Prec + Prec.transpose(1, 2))
 
-    # Sigma_i = Prec_i^{-1} by one batched solve. As in solve_spd, spots whose
-    # solve fails get diagonal jitter 1e-10, then 1e-9.
+    # posterior covariances, with jitter where the solve fails
     I_b = I_K.expand(n, K, K)
     Sigma, info = torch.linalg.solve_ex(Prec, I_b)
     bad = info != 0
@@ -185,7 +162,7 @@ def update_eta(
         eps *= 10.0
         tries += 1
 
-    # mu_eta_i = Sigma_i mu_Xi_i^T mu_Theta^T diag(E[1/sigma^2]) y_i
+    # posterior means
     rhs_L = (Y * e_sig[None, :]) @ mu_Theta  # (n, L)
     v = torch.einsum("ilk,il->ik", mu_Xi, rhs_L)  # (n, K)
     mu_eta = torch.einsum("ikj,ij->ik", Sigma, v)  # (n, K)
@@ -207,12 +184,7 @@ def update_Theta(
     a_sigma,
     b_sigma,
 ):
-    """Row g of Theta: N(m_g, S_g), with
-
-        S_g^{-1} = diag(E[phi_g] E[tau]) + E[1 / sigma_g^2] sum_i E[Gamma_i Gamma_i^T],
-        m_g = S_g E[1 / sigma_g^2] sum_i y_ig E[Gamma_i].
-
-    Returns the means (p, L) and a list of p covariances."""
+    """Update q(Theta). Returns the means (p, L) and a list of p covariances."""
     device = Y.device
     dtype = Y.dtype
 
@@ -245,7 +217,6 @@ def update_Theta(
         Prec = E_Dg + e_sig_inv_g * E_GtGamma + 1e-8 * I_L
         Prec = 0.5 * (Prec + Prec.T)
 
-        # Sigma_g = Prec^{-1}
         Sigma_g, _ = solve_spd(Prec, I_L)
 
         mu_g = e_sig_inv_g * (E_Gamma.T @ Y[:, g])  # (L,)
@@ -258,7 +229,7 @@ def update_Theta(
 
 
 def update_phi(mu_Theta, Sigma_Theta_list, a_delta, b_delta, nu):
-    """phi_gr ~ Ga((nu + 1) / 2, (nu + E[tau_r] E[theta_gr^2]) / 2)."""
+    """Update q(phi). Returns the shapes and rates, (p, L)."""
     device = mu_Theta.device
     dtype = mu_Theta.dtype
 
@@ -277,10 +248,10 @@ def update_phi(mu_Theta, Sigma_Theta_list, a_delta, b_delta, nu):
 
 
 def update_delta(mu_Theta, Sigma_Theta_list, a_phi, b_phi, a_delta_prior, b_delta):
-    """delta_h ~ Ga(a_h + p (L - h + 1) / 2, 1 + sum_{r >= h} H_r tau_r^{(h)} / 2),
-    H_r = sum_g E[phi_gr] E[theta_gr^2] and tau_r^{(h)} = prod_{m <= r, m != h}
-    E[delta_m], one h after another. a_delta_prior holds the prior shapes a_h, not
-    the current ones."""
+    """Update q(delta). Returns the shapes and rates, (L,).
+
+    a_delta_prior: the prior shapes, not the current ones.
+    """
     device = mu_Theta.device
     dtype = mu_Theta.dtype
 
@@ -294,17 +265,15 @@ def update_delta(mu_Theta, Sigma_Theta_list, a_phi, b_phi, a_delta_prior, b_delt
     E_theta2 = mu_Theta**2 + diagS  # (p, L)
     H = (e_phi * E_theta2).sum(dim=0)  # (L,)
 
-    # Posterior shape: depends only on dimensions, so recompute from the prior.
     counts = torch.arange(L, 0, -1, device=device, dtype=dtype)  # L, L-1, ..., 1
     new_a_delta = a_delta_prior + 0.5 * p * counts
 
-    # Sequential update of the rates.
     new_b_delta = b_delta.clone()
     for h in range(L):
-        e_delta = new_a_delta / new_b_delta  # current variational means
+        e_delta = new_a_delta / new_b_delta
         e_excl = e_delta.clone()
         e_excl[h] = 1.0
-        # tau_excl[r] = prod_{m<=r, m!=h} E[delta_m]  (= E[tau_r] / E[delta_h])
+        # E[tau_r] / E[delta_h]
         tau_excl = torch.cumprod(e_excl, dim=0)
         suffix_h = torch.dot(H[h:], tau_excl[h:])
         new_b_delta[h] = 1.0 + 0.5 * suffix_h
@@ -315,11 +284,7 @@ def update_delta(mu_Theta, Sigma_Theta_list, a_phi, b_phi, a_delta_prior, b_delt
 def update_sigma(
     Y, mu_Theta, Sigma_Theta_list, mu_eta, Sigma_eta_list, mu_Xi, var_Xi, a0, b0
 ):
-    """sigma_g^2 ~ InvGa(a0 + n / 2, b0 + RSS_g / 2), with
-
-    RSS_g = sum_i E[(y_ig - theta_g^T Gamma_i)^2]
-          = sum_i y_ig^2 - 2 sum_i y_ig mu_g^T E[Gamma_i]
-            + tr(E[theta_g theta_g^T] sum_i E[Gamma_i Gamma_i^T])."""
+    """Update q(sigma^2). Returns the shapes and rates, (p,)."""
     device = Y.device
     dtype = Y.dtype
 
@@ -337,29 +302,27 @@ def update_sigma(
 
     a_sigma = a0 + 0.5 * float(n) * torch.ones(p, device=device, dtype=dtype)
 
-    # Second moment of eta per spot: M_eta[i] = Sigma_eta[i] + mu_eta[i] mu_eta[i]^T
+    # E[eta_i eta_i^T]
     Sigma_eta = torch.stack(Sigma_eta_list, dim=0)  # (n, K, K)
     M_eta = Sigma_eta + mu_eta.unsqueeze(2) * mu_eta.unsqueeze(1)  # (n, K, K)
 
-    # G_sum = sum_i E[Gamma_i Gamma_i^T]   (Gamma_i = Xi_i eta_i)
+    # sum_i E[Gamma_i Gamma_i^T]
     XiM = torch.einsum("ilk,ikm->ilm", mu_Xi, M_eta)  # (n, L, K)
-    G_sum = torch.einsum("ilm,ipm->lp", XiM, mu_Xi)  # (L, L), sums over spots
+    G_sum = torch.einsum("ilm,ipm->lp", XiM, mu_Xi)  # (L, L)
     Mdiag = torch.diagonal(M_eta, dim1=1, dim2=2)  # (n, K)
     diag_corr = (var_Xi * Mdiag.unsqueeze(1)).sum(dim=(0, 2))  # (L,)
     idx = torch.arange(L, device=device)
     G_sum[idx, idx] += diag_corr
 
-    # E[Gamma_i] = Xi_i eta_i
+    # E[Gamma_i]
     XiEta = torch.einsum("ilk,ik->il", mu_Xi, mu_eta)  # (n, L)
 
-    # Quadratic term per gene: sum_i tr(E[theta_g theta_g^T] E[Gamma_i Gamma_i^T])
-    #   = mu_g^T G_sum mu_g + tr(Sigma_Theta_g G_sum)
+    # expected residual sum of squares
     Sig_Theta = torch.stack(Sigma_Theta_list, dim=0)  # (p, L, L)
     quad = (mu_Theta @ G_sum * mu_Theta).sum(dim=1) + (Sig_Theta * G_sum).sum(
         dim=(1, 2)
     )  # (p,)
 
-    # Cross term per gene: sum_i 2 Y[i,g] mu_g^T E[Gamma_i]
     C = Y.T @ XiEta  # (p, L)
     cross = 2.0 * (mu_Theta * C).sum(dim=1)  # (p,)
 
@@ -372,26 +335,17 @@ def update_sigma(
 
 
 def cavi(Y, init, basis, *, min_iter=100, max_iter=1000, tol=1e-6, xi_store=None):
-    """Sweeps of CAVI, in the order eta, Theta, phi, delta, Xi, sigma^2, with the
-    fields under the HSGP prior of basis (scr.HSGPBasis).
+    """Fit the model by coordinate ascent.
 
-    Y: (n, p), on the device and dtype of init (scr.scr_init). init["a_delta"] must
-    be the prior shapes of delta.
+    Y: (n, p) tensor. init: from scr_init. basis: an HSGPBasis.
+    min_iter, max_iter: fewest and most sweeps.
+    tol: stop when the relative change of the ELBO over ELBO_EVERY sweeps is at most
+    tol; 0 runs max_iter sweeps.
+    xi_store: a dict that receives the coefficients of the fields.
 
-    The ELBO is computed every ELBO_EVERY sweeps and at the last. From min_iter on,
-    the fit stops at the first such sweep t with
-
-        |ELBO_t - ELBO_{t - ELBO_EVERY}| / |ELBO_t| <= tol,
-
-    and otherwise after max_iter sweeps; tol = 0 runs exactly max_iter. The means of
-    Theta and Xi keep drifting along directions that leave Sigma(s) unchanged
-    (Theta R, R^{-1} Xi), so their relative change, trace["L2_rel"], is recorded but
-    not used to stop.
-
-    xi_store receives E[beta_rk] and the Cholesky factor of its precision at the
-    last sweep. Returns {"params": ..., "trace": ...}; trace["converged"] says
-    whether the ELBO rule stopped the fit."""
-    from .hsgp import update_xi_hsgp  # scr.hsgp imports this module
+    Returns {"params": ..., "trace": ...}.
+    """
+    from .hsgp import update_xi_hsgp  # avoids a circular import
 
     with torch.no_grad():
         mu_Theta = init["mu_Theta"]
@@ -470,7 +424,7 @@ def cavi(Y, init, basis, *, min_iter=100, max_iter=1000, tol=1e-6, xi_store=None
                 mu_Theta, Sigma_Theta_list, a_phi, b_phi, a_delta_prior, b_delta
             )
 
-            # xi
+            # Xi
             mu_Xi, var_Xi = update_xi_hsgp(
                 Y,
                 basis,
@@ -485,7 +439,7 @@ def cavi(Y, init, basis, *, min_iter=100, max_iter=1000, tol=1e-6, xi_store=None
                 store=store,
             )
 
-            # sigma
+            # sigma^2
             a_sigma, b_sigma = update_sigma(
                 Y,
                 mu_Theta,
@@ -580,15 +534,11 @@ def cavi(Y, init, basis, *, min_iter=100, max_iter=1000, tol=1e-6, xi_store=None
 
 
 def xi_sigma_start(Y, Theta, eta):
-    """Starting Xi and noise variances from Y (n, p), Theta (p, L) and eta (n, K).
+    """Starting values of Xi and sigma^2 from least-squares scores.
 
-    z_i = (Theta^T Theta)^{-1} Theta^T y_i (L,), Xi_i = z_i eta_i^T / ||eta_i||^2 (L, K)
-    and var(Xi_i) = sig2_i diag((Theta^T Theta)^{-1}) |eta_i|^T^2 / ||eta_i||^4, with
-    sig2_i = ||y_i - Theta z_i||^2 / max(p - rank(Theta), 1); Xi_i = 0 where
-    ||eta_i||^2 < 1e-12. sigma^2_g is the median over spots of
-    diag(cov(Y) - Lambda_i Lambda_i^T)_g, Lambda_i = Theta Xi_i (p, K), whose
-    diagonal is (Theta z_i)_g^2 / ||eta_i||^2. Returns mu_Xi (n, L, K),
-    var_Xi (n, L, K) and sigma^2 (p,); tests.reference.xi_sigma_start loops over spots."""
+    Y: (n, p), Theta: (p, L), eta: (n, K). Returns mu_Xi and var_Xi (n, L, K) and
+    sigma^2 (p,).
+    """
     p = Y.shape[1]
     AtA = Theta.T @ Theta
     try:
@@ -596,17 +546,17 @@ def xi_sigma_start(Y, Theta, eta):
         AtA_inv = np.linalg.solve(L_AtA.T, np.linalg.solve(L_AtA, np.eye(len(AtA))))
     except np.linalg.LinAlgError:
         AtA_inv = np.linalg.inv(AtA)
-    e2 = (eta**2).sum(1)  # n
+    e2 = (eta**2).sum(1)  # (n,)
     keep = e2 >= 1e-12
-    # 1 / ||eta_i||^2, and 0 where the spot is skipped
+    # 1 / ||eta_i||^2, or 0 where eta_i is 0
     w = np.where(keep, 1.0 / np.where(keep, e2, 1.0), 0.0)
-    Z = Y @ (AtA_inv @ Theta.T).T  # n x L, rows z_i
+    Z = Y @ (AtA_inv @ Theta.T).T  # (n, L)
     resid = Y - Z @ Theta.T
-    sig2 = (resid**2).sum(1) / max(p - np.linalg.matrix_rank(Theta), 1)  # n
+    sig2 = (resid**2).sum(1) / max(p - np.linalg.matrix_rank(Theta), 1)  # (n,)
     mu_Xi = Z[:, :, None] * (eta * w[:, None])[:, None, :]
-    se = np.sqrt(sig2[:, None] * np.diag(AtA_inv)[None, :])  # n x L
+    se = np.sqrt(sig2[:, None] * np.diag(AtA_inv)[None, :])  # (n, L)
     var_Xi = (se[:, :, None] * (np.abs(eta) * w[:, None])[:, None, :]) ** 2
-    lam2 = (Z @ Theta.T) ** 2 * (e2 * w**2)[:, None]  # n x p
+    lam2 = (Z @ Theta.T) ** 2 * (e2 * w**2)[:, None]  # (n, p)
     sigma2 = np.median(np.diag(np.cov(Y, rowvar=False))[None, :] - lam2, axis=0)
     return mu_Xi, var_Xi, sigma2
 
@@ -624,18 +574,14 @@ def scr_init(
     device=None,
     dtype=None,
 ):
-    """The initial state for scr.cavi from a sparse PCA of Y (n, p), K <= L.
+    """Starting values for cavi from a sparse PCA of Y (n, p).
 
-    Scores scaled to unit SD, with the scale moved to the loadings, give mu_Theta
-    (p, L) and, from their first K columns, mu_eta (n, K). With z_i the least-squares
-    scores of y_i on mu_Theta, Xi_i starts at z_i eta_i^T / ||eta_i||^2 with variances
-    from the residuals, and sigma^2 at the median over spots of diag(cov(Y) -
-    Lambda_i Lambda_i^T). One update each of Theta and eta makes them consistent.
-
-    a_delta holds the prior shapes of delta, (a1, a2) or one per column; b_delta is
-    only the starting rate of q(delta), whose prior rate is 1. a0, b0 and nu are the
-    priors of sigma^2 and phi. spca_alpha is the L1 penalty of sklearn's SparsePCA,
-    fitted to the centred Y with ridge_alpha 0.01."""
+    L, K: columns of Theta and factors, K <= L.
+    a_delta: prior shapes of delta, (a1, a2) or one per column.
+    b_delta: starting rate of q(delta).
+    a0, b0: prior of sigma^2. nu: prior of phi.
+    spca_alpha: L1 penalty of the sparse PCA.
+    """
     if device is None:
         device = DEVICE
     if dtype is None:
@@ -672,8 +618,8 @@ def scr_init(
     spca = SparsePCA(
         n_components=L, alpha=spca_alpha, ridge_alpha=SPCA_RIDGE_ALPHA, n_jobs=-1
     )
-    scores = spca.fit_transform(Y_center)  # N x L
-    Theta = spca.components_.T  # p x L
+    scores = spca.fit_transform(Y_center)  # (n, L)
+    Theta = spca.components_.T  # (p, L)
 
     for col in range(L):
         col_std = scores[:, col].std(ddof=1)
@@ -682,8 +628,8 @@ def scr_init(
         scores[:, col] /= col_std
         Theta[:, col] *= col_std
 
-    mu_Theta_np = Theta  # p x L
-    mu_eta_np = scores[:, :K]  # N x K
+    mu_Theta_np = Theta  # (p, L)
+    mu_eta_np = scores[:, :K]  # (n, K)
 
     mu_Xi_np, var_Xi_np, sigma_est = xi_sigma_start(Y, mu_Theta_np, mu_eta_np)
 
