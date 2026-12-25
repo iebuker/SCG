@@ -1,4 +1,4 @@
-"""Identify SCGs with a split likelihood ratio test and e-BH."""
+"""Identify SCGs by whether a fit to half of the spots predicts the other half."""
 
 import copy
 
@@ -11,23 +11,49 @@ from .model import cavi, scr_init
 
 __all__ = [
     "identify_scgs",
-    "ebh_qvalues",
+    "split_statistic",
+    "bh_qvalues",
     "correlation_surfaces",
-    "variance_slope",
 ]
 
-CHUNK = 1000  # spots per batch
+CHUNK = 1000  # spots, or pairs, per batch
 
 
-def ebh_qvalues(log_e):
-    """e-BH q-values from log e-values."""
-    log_e = np.asarray(log_e, dtype=float)
-    m = log_e.size
-    order = np.argsort(-log_e, kind="stable")
-    log_q = np.minimum(np.log(m / np.arange(1, m + 1)) - log_e[order], 0.0)
+def bh_qvalues(p):
+    """Benjamini-Hochberg q-values."""
+    p = np.asarray(p, dtype=float)
+    m = p.size
+    order = np.argsort(p, kind="stable")
     q = np.empty(m)
-    q[order] = np.exp(np.minimum.accumulate(log_q[::-1])[::-1])
-    return q
+    q[order] = np.minimum.accumulate((p[order] * m / np.arange(1, m + 1))[::-1])[::-1]
+    return np.minimum(q, 1.0)
+
+
+def split_statistic(Y, sd, rho):
+    """T of every pair, (E,): do the held-out products follow the predicted correlations?
+
+    z = Y / sd, scaled to mean square 1
+    u = z_j z_k - r (z_j^2 + z_k^2) / 2,  r = mean(z_j z_k)
+    T = sqrt(n) mean(L) / sd(L),  L = (u - mean(u)) (rho - mean(rho))
+
+    Y: (n, p) held-out expression. sd (n, p), rho (n, E): predicted at the same spots,
+    with the pairs in the order of np.triu_indices(p, 1). If the correlation is constant,
+    T is approximately N(0, 1).
+    """
+    n, p = Y.shape
+    j, k = torch.triu_indices(p, p, 1, device=Y.device)
+    z = Y / sd
+    z = z / torch.sqrt((z**2).mean(0))
+    T = []
+    for a in range(0, len(j), CHUNK):
+        zj, zk = z[:, j[a : a + CHUNK]], z[:, k[a : a + CHUNK]]
+        predicted = rho[:, a : a + CHUNK]
+        u = zj * zk
+        u = u - u.mean(0) * (zj**2 + zk**2) / 2
+        L = (u - u.mean(0)) * (predicted - predicted.mean(0))
+        spread = L.std(0, correction=0)
+        T.append(n**0.5 * L.mean(0) / torch.where(spread > 0, spread, torch.inf))
+    return torch.cat(T)
 
 
 def _mean_sd_corr(params, mu_Xi, var_Xi, iu):
@@ -77,42 +103,6 @@ def correlation_surfaces(params, Phi=None, store=None):
     return torch.cat(sd), torch.cat(rho)
 
 
-def _sd(params, mu_Xi, var_Xi):
-    """SDs (n, p) of the posterior mean of Sigma(s_i)."""
-    none = torch.zeros(2, 0, dtype=torch.long, device=mu_Xi.device)
-    return _mean_sd_corr(params, mu_Xi, var_Xi, none)[0]
-
-
-def _fitted_sd(params):
-    """SDs (n, p) at the fitted spots."""
-    n = len(params["mu_Xi"])
-    return torch.cat(
-        [
-            _sd(params, params["mu_Xi"][i : i + CHUNK], params["var_Xi"][i : i + CHUNK])
-            for i in range(0, n, CHUNK)
-        ]
-    )
-
-
-def _predicted_sd(params, store, Phi):
-    """SDs (n, p) at the rows of Phi."""
-    L, K = params["mu_Theta"].shape[1], params["mu_eta"].shape[1]
-    return torch.cat(
-        [
-            _sd(params, *_predict_xi(store, Phi[i : i + CHUNK], L, K))
-            for i in range(0, len(Phi), CHUNK)
-        ]
-    )
-
-
-def variance_slope(Y, sd):
-    """Slope of log Y^2 on log sd^2 with one intercept per gene. Y, sd: (n, p)."""
-    ly = torch.log((Y**2).clamp_min(torch.finfo(Y.dtype).tiny))
-    x = 2.0 * torch.log(sd)
-    xc, lc = x - x.mean(0), ly - ly.mean(0)
-    return (xc * lc).sum() / (xc * xc).sum()
-
-
 def _fit(Y, rows, basis, init_kwargs, cavi_kwargs):
     """Fit the spots in rows. Returns the fit and its xi_store."""
     half = copy.copy(basis)
@@ -122,31 +112,6 @@ def _fit(Y, rows, basis, init_kwargs, cavi_kwargs):
     )
     store = {}
     return cavi(Y[rows], init, half, xi_store=store, **(cavi_kwargs or {})), store
-
-
-def _log_ratio(Y, Phi, params, store, iu, c, gamma):
-    """Held-out log likelihood ratio of every pair, (E,).
-
-    Y, Phi: the held-out spots. params, store: the fit to the training spots. The
-    predicted SDs are recalibrated as sqrt(c) sd^gamma.
-    """
-    n, p = Y.shape
-    L, K = params["mu_Theta"].shape[1], params["mu_eta"].shape[1]
-    ll_vary = torch.zeros(iu.shape[1], device=Y.device, dtype=Y.dtype)
-    S = torch.zeros(p, p, device=Y.device, dtype=Y.dtype)
-    for i in range(0, n, CHUNK):
-        sd, rho = _mean_sd_corr(
-            params, *_predict_xi(store, Phi[i : i + CHUNK], L, K), iu
-        )
-        Z = Y[i : i + CHUNK] / (torch.sqrt(c) * sd**gamma)
-        S += Z.T @ Z / n
-        a, b, w = Z[:, iu[0]], Z[:, iu[1]], 1.0 - rho**2
-        ll_vary += (
-            -0.5 * torch.log(w) - (a * a + b * b - 2 * rho * a * b) / (2 * w)
-        ).sum(0)
-    v = torch.diagonal(S)
-    ll_const = -0.5 * n * torch.log(v[iu[0]] * v[iu[1]] - S[iu[0], iu[1]] ** 2) - n
-    return ll_vary - ll_const
 
 
 def identify_scgs(
@@ -159,26 +124,32 @@ def identify_scgs(
     basis_kwargs=None,
     cavi_kwargs=None,
     alpha=0.1,
+    min_effect=0.05,
     seed=0,
     record=None,
 ):
     """Test every gene pair for a spatially varying correlation.
 
+    The model is fitted to each random half of the spots and tested on the other half by
+    split_statistic. T is the mean of the two statistics and p = 1 - Phi(T). A pair is an
+    SCG if its Benjamini-Hochberg q-value is at most alpha and its effect T / sqrt(n / 2)
+    is at least min_effect.
+
     Y: (n, p) tensor. S: (n, 2) coordinates.
     init_kwargs: arguments of scr_init other than Y.
     ell: lengthscale; None estimates it from each training half.
     basis_kwargs, cavi_kwargs: passed to HSGPBasis and cavi.
-    alpha: FDR level. seed: for the random splits.
+    alpha: FDR level. min_effect: smallest effect of an SCG, 0 for none.
+    seed: for the random halves.
     record: a list that receives the details of each half.
 
-    Returns a data frame with one row per pair: log_e, p_value, q_value and scg.
+    Returns a data frame with one row per pair: T, effect, p_value, q_value and scg.
     """
     n, p = Y.shape
     S = np.asarray(S, dtype=float)
-    iu = torch.triu_indices(p, p, 1, device=Y.device)
     perm = torch.as_tensor(np.random.default_rng(seed).permutation(n), device=Y.device)
     folds = perm[: n // 2], perm[n // 2 :]
-    log_r, halves = [], []
+    T, halves = [], []
     with torch.no_grad():
         for test, train in (folds, folds[::-1]):
             S_train = S[train.cpu().numpy()]
@@ -195,21 +166,11 @@ def identify_scgs(
                 dtype=Y.dtype,
                 **(basis_kwargs or {}),
             )
+            fit, store = _fit(Y, train, basis, init_kwargs, cavi_kwargs)
+            sd, rho = correlation_surfaces(fit["params"], basis.Phi[test], store)
+            T.append(split_statistic(Y[test].cpu(), sd, rho))
             halves.append(
                 dict(ell=ell_half, c=basis.c_d.tolist(), m=basis.m_d.tolist())
-            )
-            fit, store = _fit(Y, train, basis, init_kwargs, cavi_kwargs)
-            inner = np.random.default_rng([seed, len(halves)]).permutation(len(train))
-            inner = torch.as_tensor(inner, device=Y.device)
-            a, b = train[inner[: len(train) // 2]], train[inner[len(train) // 2 :]]
-            fit_a, store_a = _fit(Y, a, basis, init_kwargs, cavi_kwargs)
-            gamma = variance_slope(
-                Y[b], _predicted_sd(fit_a["params"], store_a, basis.Phi[b])
-            )
-            c = (Y[train] ** 2 / _fitted_sd(fit["params"]) ** (2.0 * gamma)).mean(0)
-            halves[-1].update(gamma=float(gamma), dispersion_mean=float(c.mean()))
-            log_r.append(
-                _log_ratio(Y[test], basis.Phi[test], fit["params"], store, iu, c, gamma)
             )
             if record is not None:
                 record.append(
@@ -221,29 +182,25 @@ def identify_scgs(
                         xi_store=store,
                         ell_acf=ell_acf,
                         acf=acf,
-                        inner_a=a,
-                        inner_b=b,
-                        inner_fit=fit_a,
-                        inner_store=store_a,
-                        dispersion=c,
-                        gamma=gamma,
-                        log_u=log_r[-1],
+                        T=T[-1],
                     )
                 )
-        log_e = (torch.logaddexp(*log_r) - np.log(2.0)).cpu().numpy()
-
-        g, h = iu[0].cpu().numpy(), iu[1].cpu().numpy()
-        q = ebh_qvalues(log_e)
-        out = pd.DataFrame(
-            {
-                "edge": [f"{a}-{b}" for a, b in zip(g, h)],
-                "gene1": g,
-                "gene2": h,
-                "log_e": log_e,
-                "p_value": np.exp(np.minimum(-log_e, 0.0)),
-                "q_value": q,
-                "scg": q <= alpha,
-            }
-        )
+    mean = (T[0] + T[1]) / 2
+    p_value = (torch.special.erfc(mean / 2**0.5) / 2).numpy()
+    q_value = bh_qvalues(p_value)
+    effect = mean.numpy() / np.sqrt(n / 2)
+    g, h = np.triu_indices(p, 1)
+    out = pd.DataFrame(
+        {
+            "edge": [f"{a}-{b}" for a, b in zip(g, h)],
+            "gene1": g,
+            "gene2": h,
+            "T": mean.numpy(),
+            "effect": effect,
+            "p_value": p_value,
+            "q_value": q_value,
+            "scg": (q_value <= alpha) & (effect >= min_effect),
+        }
+    )
     out.attrs["halves"] = halves
     return out

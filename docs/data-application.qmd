@@ -114,9 +114,11 @@ plt.show()
 
 ## SCG Identification
 
-`scr.identify_scgs` tests, for each pair of genes, the null hypothesis that their correlation does not vary over the tissue. The spots are split at random into two halves. The model is fitted to each half, with its own length-scale, basis and starting values, and the correlations it predicts at the other half's spots are compared there with the best constant correlation by a likelihood ratio. The two ratios are averaged into an e-value $E$ ([Wasserman, Ramdas & Balakrishnan, 2020](https://doi.org/10.1073/pnas.1922664117)), which gives the p-value $\min(1, 1/E)$, and the false discovery rate is controlled at $\alpha = 0.1$ by the e-BH procedure ([Wang & Ramdas, 2022](https://doi.org/10.1111/rssb.12489)).
+`scr.identify_scgs` tests, for each pair of genes, the null hypothesis that their correlation does not vary over the tissue. The spots are split at random into two halves. The model is fitted to one half, with its own length-scale, basis and starting values, and predicts the standard deviations and correlations at the other half's spots. The statistic $T$ measures whether the products of the two standardized genes at those spots follow the predicted correlations. If the correlation is constant there is nothing to predict, and $T$ is approximately standard normal. The halves are swapped, the two statistics are averaged, and the false discovery rate is controlled at $\alpha = 0.1$ by the Benjamini–Hochberg procedure.
 
-The function returns a dataframe with one row per pair: `log_e`, `p_value`, `q_value` and the call `scg`. The standard deviation over spots of the correlation fitted to all the data, `spatial_sd`, serves as an effect size.
+With many spots, very small variation is significant. An SCG must therefore also have an effect size $T / \sqrt{n/2}$ of at least `min_effect`, which is 0.05 by default. For an accurate fit, the effect size is roughly the standard deviation of the correlation over the tissue.
+
+The function returns a dataframe with one row per pair: `T`, `effect`, `p_value`, `q_value` and the call `scg`. We add `spatial_sd`, the standard deviation over spots of the correlation fitted to all the data.
 
 ```{python}
 #| eval: false
@@ -136,6 +138,7 @@ results = scr.identify_scgs(
     ),
     kernel="matern32",
     alpha=0.1,
+    min_effect=0.05,
 )
 _, rho = scr.correlation_surfaces(fit["params"])
 results["spatial_sd"] = rho.std(0).numpy()

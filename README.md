@@ -50,12 +50,21 @@ fit = scr.select_lengthscale(Y_t, S, init)["fit"]
 # SDs (n, p) and correlations (n, pairs) at every spot
 sd, rho = scr.correlation_surfaces(fit["params"])
 
-# SCGs at FDR 0.1
-calls = scr.identify_scgs(Y_t, S, priors, alpha=0.1)
-calls["spatial_sd"] = rho.std(0).numpy()  # effect size
+# SCGs at FDR 0.1 with an effect of at least 0.05
+calls = scr.identify_scgs(Y_t, S, priors, alpha=0.1, min_effect=0.05)
+calls["spatial_sd"] = rho.std(0).numpy()
 ```
 
-`calls` has one row per gene pair with `log_e`, `p_value`, `q_value` and `scg`.
+`calls` has one row per gene pair with `T`, `effect`, `p_value`, `q_value` and `scg`.
+
+- The model is fitted to a random half of the spots, and `T` measures how well the predicted
+  correlations follow the products of the two genes in the other half. The halves are then
+  swapped and the two values averaged.
+- `T` is approximately standard normal or less spread if the correlation is constant, which
+  gives `p_value` and the Benjamini-Hochberg `q_value`.
+- `effect` is `T / sqrt(n / 2)`, which does not grow with the number of spots.
+- `scg` is true if `q_value <= alpha` and `effect >= min_effect`. Use `min_effect=0` for the
+  test alone.
 
 To set the lengthscale yourself:
 

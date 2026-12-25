@@ -59,6 +59,7 @@ results = scr.identify_scgs(
     S,
     init_kwargs,
     alpha=0.1,
+    min_effect=0.05,
 )
 print(results[results["scg"]])
 ```

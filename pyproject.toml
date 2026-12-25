@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scr"
-version = "0.2.2"
+version = "0.3.0"
 description = "Variational inference for spatial covariance regression"
 requires-python = ">=3.10"
 license = "MIT"

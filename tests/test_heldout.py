@@ -4,7 +4,6 @@ import numpy as np
 import torch
 
 import scr
-from conftest import simulate
 
 INIT = dict(L=4, K=4, a_delta=(2.1, 3.1), b_delta=1.0, a0=2.0, b0=1.0, nu=3.0)
 
@@ -23,10 +22,10 @@ def _run(null):
     return res, truth["is_scg"]
 
 
-def test_ebh_matches_definition():
+def test_bh_matches_definition():
     """q-values of a small example worked out by hand."""
-    e = np.array([1000.0, 30.0, 0.5, 2.0])
-    np.testing.assert_allclose(scr.ebh_qvalues(np.log(e)), [0.004, 4 / 60, 1.0, 4 / 6])
+    p = np.array([0.01, 0.5, 0.02, 0.9])
+    np.testing.assert_allclose(scr.bh_qvalues(p), [0.04, 2 / 3, 0.04, 0.9])
 
 
 def test_finds_signal_without_false_calls():
@@ -72,22 +71,21 @@ def test_held_out_expression_does_not_reach_the_fit():
             scr.heldout.cavi = cavi
         ells.append([h["ell"] for h in res.attrs["halves"]])
         fits.append([f["params"]["mu_Xi"] for f in seen])
-    # order: half 1, its inner fit, half 2, its inner fit
-    assert ells[0][0] == ells[1][0]
-    assert torch.equal(fits[0][0], fits[1][0]) and torch.equal(fits[0][1], fits[1][1])
-    assert ells[0][1] != ells[1][1] and not torch.equal(fits[0][2], fits[1][2])
+    # the first half's fit never sees the changed spots, the second one does
+    assert ells[0][0] == ells[1][0] and torch.equal(fits[0][0], fits[1][0])
+    assert ells[0][1] != ells[1][1] and not torch.equal(fits[0][1], fits[1][1])
 
 
 def test_record_holds_what_the_test_used():
-    """The record reproduces log_e and the fitted surfaces."""
+    """The record reproduces T and the fitted surfaces."""
     Y, S, _ = scr.simulate_modules(900, seed=0)
     Y = torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE)
     halves = []
     res = scr.identify_scgs(
         Y, S, INIT, ell=0.5, cavi_kwargs={"max_iter": 3}, record=halves
     )
-    log_u = [scr.to_numpy(h["log_u"]) for h in halves]
-    np.testing.assert_allclose(res["log_e"], np.logaddexp(*log_u) - np.log(2))
+    T = [scr.to_numpy(h["T"]) for h in halves]
+    np.testing.assert_allclose(res["T"], (T[0] + T[1]) / 2)
     for h in halves:
         spots = torch.cat([h["test"], h["train"]]).sort().values.cpu()
         assert torch.equal(spots, torch.arange(len(Y)))
@@ -98,106 +96,49 @@ def test_record_holds_what_the_test_used():
             torch.testing.assert_close(a, b)
 
 
-def _toy_half(seed=0):
-    """One half of a small dataset (n = 49, p = 5)."""
-    Y, S = simulate(n_side=7, p=5, seed=seed)
-    Y = torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE)
-    halves = []
-    scr.set_seed(seed)
-    scr.identify_scgs(
-        Y,
-        S,
-        dict(INIT, L=2, K=2),
-        ell=0.5,
-        basis_kwargs=dict(m=4, c=1.5),
-        cavi_kwargs={"max_iter": 5},
-        record=halves,
-    )
-    return Y, halves[0]
-
-
-def _dense_sigma(params):
-    """Posterior mean of Sigma(s_i), one spot at a time, (n, p, p)."""
-    q = {k: scr.to_numpy(v) for k, v in params.items() if k != "Sigma_Theta_list"}
-    ST = np.stack([scr.to_numpy(m) for m in params["Sigma_Theta_list"]])
-    out = []
-    for mx, vx in zip(q["mu_Xi"], q["var_Xi"]):
-        A = mx @ mx.T + np.diag(vx.sum(1))
-        C = q["mu_Theta"] @ A @ q["mu_Theta"].T
-        C += np.diag([np.trace(A @ ST[g]) for g in range(len(ST))])
-        out.append(C + np.diag(q["b_sigma"] / (q["a_sigma"] - 1.0)))
-    return np.array(out)
-
-
-def test_recalibration_matches_dense():
-    """gamma and c match a dense least-squares solve."""
-    Y, half = _toy_half()
-    y = scr.to_numpy(Y)
-    b = half["inner_b"].cpu().numpy()
-    Phi_b = half["basis"].Phi[half["inner_b"]]
-    inner = half["inner_fit"]["params"]
-    sd_b = scr.correlation_surfaces(inner, Phi_b, half["inner_store"])[0].numpy()
-    n, p = sd_b.shape
-    X = np.c_[np.kron(np.eye(p), np.ones((n, 1))), np.log(sd_b**2).T.ravel()]
-    gamma = np.linalg.lstsq(X, np.log(y[b] ** 2).T.ravel(), rcond=None)[0][-1]
-    np.testing.assert_allclose(float(half["gamma"]), gamma, rtol=1e-8)
-    train = half["train"].cpu().numpy()
-    sd = np.sqrt(np.einsum("igg->ig", _dense_sigma(half["fit"]["params"])))
-    c = (y[train] ** 2 / sd ** (2 * float(half["gamma"]))).mean(0)
-    np.testing.assert_allclose(scr.to_numpy(half["dispersion"]), c, rtol=1e-10)
-
-
-def test_inner_split_stays_in_the_training_half():
-    """The inner split partitions the training half."""
-    _, half = _toy_half()
-    inner = torch.cat([half["inner_a"], half["inner_b"]]).sort().values
-    assert torch.equal(inner, half["train"].sort().values)
-
-
-def _slope(true_power, seed=0):
-    """gamma when the true SD is sd^true_power."""
-    rng = np.random.default_rng(seed)
-    n, p = 20000, 5
-    sd = np.exp(0.5 * rng.standard_normal((n, 1)) + 0.3 * rng.standard_normal((n, p)))
-    y = sd**true_power * rng.standard_normal((n, p))
-    t = dict(device=scr.DEVICE, dtype=scr.DTYPE)
-    return float(scr.variance_slope(torch.as_tensor(y, **t), torch.as_tensor(sd, **t)))
-
-
-def test_slope_is_one_for_right_variances():
-    """Correct SDs give a slope of 1."""
-    assert abs(_slope(1.0) - 1.0) < 0.02
-
-
-def test_slope_finds_a_flat_variance_field():
-    """A true SD of sd^2 gives a slope of 2."""
-    assert abs(_slope(2.0) - 2.0) < 0.02
-
-
-def test_slope_is_zero_for_a_spurious_pattern():
-    """A constant true SD gives a slope of 0."""
-    assert abs(_slope(0.0)) < 0.02
-
-
-def test_log_ratio_matches_dense():
-    """log U matches bivariate normal densities."""
-    from scipy.stats import multivariate_normal
-
-    Y, half = _toy_half()
-    test = half["test"].cpu().numpy()
-    Phi = half["basis"].Phi[half["test"]]
-    sd, rho = scr.correlation_surfaces(half["fit"]["params"], Phi, half["xi_store"])
-    sd, rho = sd.numpy(), rho.numpy()
-    c, gamma = scr.to_numpy(half["dispersion"]), float(half["gamma"])
-    Z = scr.to_numpy(Y)[test] / (np.sqrt(c) * sd**gamma)
-    j, k = np.triu_indices(Y.shape[1], 1)
+def test_statistic_matches_loop():
+    """T matches its definition, computed one pair at a time."""
+    rng = np.random.default_rng(0)
+    n, p = 40, 4
+    j, k = np.triu_indices(p, 1)
+    Y, sd = rng.standard_normal((n, p)), rng.uniform(0.5, 2.0, (n, p))
+    rho = rng.uniform(-0.5, 0.5, (n, len(j)))
+    z = Y / sd
+    z /= np.sqrt((z**2).mean(0))
     want = []
     for e, (a, b) in enumerate(zip(j, k)):
-        z = Z[:, [a, b]]
-        vary = sum(
-            multivariate_normal(cov=[[1, r], [r, 1]]).logpdf(zi)
-            for zi, r in zip(z, rho[:, e])
-        )
-        const = multivariate_normal(cov=z.T @ z / len(z)).logpdf(z).sum()
-        want.append(vary - const)
-    np.testing.assert_allclose(scr.to_numpy(half["log_u"]), want, rtol=1e-8)
+        r = np.mean(z[:, a] * z[:, b])
+        u = z[:, a] * z[:, b] - r * (z[:, a] ** 2 + z[:, b] ** 2) / 2
+        L = (u - u.mean()) * (rho[:, e] - rho[:, e].mean())
+        want.append(np.sqrt(n) * L.mean() / L.std())
+    got = scr.split_statistic(*map(torch.as_tensor, (Y, sd, rho)))
+    np.testing.assert_allclose(got.numpy(), want, rtol=1e-10)
+
+
+def test_statistic_is_standard_normal_when_correlation_is_constant():
+    """Mean 0 and SD 1 under the null, for any predicted surface."""
+    rng = np.random.default_rng(0)
+    n, draws = 2000, 400
+    rho = torch.as_tensor(np.sin(np.linspace(0, 6, n)))[:, None]
+    T = []
+    for _ in range(draws):
+        Y = rng.multivariate_normal([0, 0], [[1, 0.4], [0.4, 1]], n)
+        Y = torch.as_tensor(Y)
+        T.append(float(scr.split_statistic(Y, torch.ones_like(Y), rho)[0]))
+    assert abs(np.mean(T)) < 4 / np.sqrt(draws)
+    assert abs(np.std(T) - 1) < 4 / np.sqrt(2 * draws)
+
+
+def test_minimum_effect():
+    """min_effect removes the pairs below it and changes nothing else."""
+    Y, S, _ = scr.simulate_modules(900, seed=0)
+    Y = torch.as_tensor(Y, device=scr.DEVICE, dtype=scr.DTYPE)
+    kwargs = dict(ell=0.5, cavi_kwargs={"max_iter": 20}, alpha=0.5)
+    scr.set_seed(0)
+    all_calls = scr.identify_scgs(Y, S, INIT, min_effect=0.0, **kwargs)
+    scr.set_seed(0)
+    calls = scr.identify_scgs(Y, S, INIT, min_effect=0.1, **kwargs)
+    np.testing.assert_allclose(calls["T"], all_calls["T"])
+    np.testing.assert_allclose(calls["effect"], calls["T"] / np.sqrt(len(Y) / 2))
+    assert calls["scg"].equals(all_calls["scg"] & (calls["effect"] >= 0.1))
+    assert calls["scg"].sum() < all_calls["scg"].sum()

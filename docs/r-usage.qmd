@@ -159,7 +159,8 @@ results <- scr$identify_scgs(
     nu = 5.0, spca_alpha = 0.01
   ),
   kernel = "matern32",
-  alpha = 0.1
+  alpha = 0.1,
+  min_effect = 0.05
 )
 results$spatial_sd <- scr$correlation_surfaces(fit$params)[[2]]$std(0L)$numpy()
 ```
